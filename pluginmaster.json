@@ -2,7 +2,7 @@
   {
     "Name": "One-Press Gather",
     "InternalName": "io.github.yufermion.one-press-gather",
-    "Version": "1.0.4",
+    "Version": "1.0.5",
     "Author": "YuFermion",
     "Punchline": "Unify direct and pickaxe/axe gathering into one key press",
     "Description": "Unifies direct gathering and pickaxe/axe multi-hit nodes into a single press of the gather key.",
@@ -11,8 +11,8 @@
     "Tags": ["gathering", "qol", "world"],
     "RepoUrl": "https://github.com/YuFermion/CabbirdOnePressGather",
     "IconUrl": "",
-    "DownloadLinkInstall": "https://github.com/YuFermion/CabbirdOnePressGather/releases/download/v1.0.4/io.github.yufermion.one-press-gather-1.0.4.zip",
-    "DownloadLinkUpdate": "https://github.com/YuFermion/CabbirdOnePressGather/releases/download/v1.0.4/io.github.yufermion.one-press-gather-1.0.4.zip",
+    "DownloadLinkInstall": "https://github.com/YuFermion/CabbirdOnePressGather/releases/download/v1.0.5/io.github.yufermion.one-press-gather-1.0.5.zip",
+    "DownloadLinkUpdate": "https://github.com/YuFermion/CabbirdOnePressGather/releases/download/v1.0.5/io.github.yufermion.one-press-gather-1.0.5.zip",
     "AcceptsFeedback": true
   }
 ]

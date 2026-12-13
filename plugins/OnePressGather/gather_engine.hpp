@@ -80,6 +80,9 @@ public:
     static constexpr const char* kWorldEntity = "Lens.Gameplay.Modules.BigWorld.WorldEntity";
     static constexpr const char* kBreakableUnit = "Azur.Gameplay.Units.World.BreakableItem";
     static constexpr const char* kWorldUnit = "Azur.Gameplay.Units.World.WorldUnit";
+    static constexpr const char* kToolStore = "Lens.Gameplay.UI.CollectionToolStore";
+    static constexpr const char* kToolTable = "Azur.Gameplay.Table.TDCollectionToolTable";
+    static constexpr const char* kToolRow = "Azur.Gameplay.Table.TDCollectionTool";
     static constexpr const char* kSimpleCollection = "Azur.Gameplay.World.WorldInteract.SimpleCollectionAction";
     static constexpr const char* kDefaultInteract = "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction";
     static constexpr const char* kAstraxiomAction = "Azur.Gameplay.World.WorldInteract.PickupAstraxiomAction";
@@ -139,7 +142,7 @@ public:
                 return result;
             }
 
-            // Confirm a live BreakableItem with OnDamageToDestroy exists before swallowing the native click.
+            // Confirm a live BreakableItem with SetDamageRecord or OnDamageToDestroy exists before swallowing click.
             if (!HasBreakableTarget(r, action, realMapId, sid)) {
                 result.decision = ClickDecision::PassThroughGather;
                 return result;
@@ -150,29 +153,32 @@ public:
             auto* service = r.Invoke(r.Method(kWorld, "get_service", kScene, {}, true));
             auto* map = service ? r.Ref(service, "map", kMap) : nullptr;
 
-            std::int32_t tool = -1;
+            std::int32_t tool = ReadActionToolType(r, action);
             std::int32_t steps = 3;
             if (map && city > 0 && realMapId > 0) {
                 if (const auto meta = ResolveBreakMetaForObject(r, map, city, realMapId)) {
-                    tool = meta->tool;
+                    if (tool <= 0) tool = meta->tool;
                     steps = meta->steps;
                 }
             }
 
             std::int32_t toolConfig = 0;
             const auto tools = ReadBestTools(r);
-            if (tools.known) {
-                if (tool == 1 || tool == 2) {
-                    toolConfig = tools.ids[static_cast<std::size_t>(tool)];
-                    // If the player lacks the required pickaxe/axe, let the game show its own tip.
-                    if (toolConfig <= 0) {
-                        result.decision = ClickDecision::PassThroughGather;
-                        return result;
-                    }
-                } else if (tool < 0 && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
+            if (tool > 0) {
+                toolConfig = (tool >= 1 && tool <= 2 && tools.known)
+                                 ? tools.ids[static_cast<std::size_t>(tool)]
+                                 : 0;
+                if (toolConfig <= 0) {
+                    toolConfig = ReadBestToolConfig(r, tool, action);
+                }
+                // If the player lacks the required pickaxe/axe, let the game show its own tip.
+                if (tools.known && toolConfig <= 0) {
                     result.decision = ClickDecision::PassThroughGather;
                     return result;
                 }
+            } else if (tools.known && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
+                result.decision = ClickDecision::PassThroughGather;
+                return result;
             }
 
             result.decision = ClickDecision::InterceptTool;
@@ -332,6 +338,8 @@ public:
             ResetScene(r);
         } catch (...) {}
         cache_.Clear();
+        spawnerMeta_.clear();
+        toolDamageCache_.clear();
         enumsBound_ = false;
         city_ = 0;
     }
@@ -372,7 +380,8 @@ private:
     enum class HitResult : std::uint8_t {
         Delivered = 0,
         Busy = 1,
-        NotFound = 2
+        NotFound = 2,
+        Completed = 3
     };
 
     struct DirectNode {
@@ -397,6 +406,7 @@ private:
         GatherKind kind{GatherKind::None};
         bool canTrigger{};
         bool animBusy{};
+        std::int32_t toolTypeId{-1};
     };
 
     struct InteractScan {
@@ -417,6 +427,7 @@ private:
         rt::Vec3 position{};
         double distanceSq{};
         std::int32_t tool{-1};
+        std::int32_t toolConfig{};
         std::int32_t steps{1};
         bool playable{};
         bool hasNativePrompt{};
@@ -435,7 +446,10 @@ private:
         std::int32_t sid{};
         bool hasRealMapId{};
         rt::Vec3 position{};
-        std::int32_t maxHits{12};
+        std::int32_t tool{-1};
+        std::int32_t toolConfig{};
+        std::int32_t damage{};
+        std::int32_t maxHits{16};
         std::int32_t hitsIssued{};
         std::int32_t consecutiveMisses{};
         double nextHitAt{};
@@ -612,8 +626,7 @@ private:
     static BestTools ReadBestTools(rt::Runtime& r) noexcept {
         BestTools tools{};
         try {
-            const auto* getStore = r.TryMethod("Lens.Gameplay.UI.CollectionToolStore", "GetStore",
-                                               "Lens.Gameplay.UI.CollectionToolStore", {}, true);
+            const auto* getStore = r.TryMethod(kToolStore, "GetStore", kToolStore, {}, true);
             if (!getStore) return tools;
             auto* store = r.Invoke(getStore);
             if (!store) return tools;
@@ -628,6 +641,121 @@ private:
             tools.known = true;
         } catch (...) {}
         return tools;
+    }
+
+    static std::int32_t ReadBestToolConfig(rt::Runtime& r, std::int32_t toolTypeId,
+                                           rt::Object* action = nullptr) noexcept {
+        try {
+            const auto* getStore = r.TryMethod(kToolStore, "GetStore", kToolStore, {}, true);
+            if (!getStore) return 0;
+            auto* store = r.Invoke(getStore);
+            if (!store) return 0;
+
+            std::int32_t cfgId = 0;
+            if (toolTypeId > 0) {
+                if (const auto* getBest =
+                        r.TryMethod(r.ClassOf(store), "GetBestToolConfigId", "System.Int32", {"System.Int32"})) {
+                    auto arg = toolTypeId;
+                    cfgId = r.Value<std::int32_t>(r.Invoke(getBest, store, {&arg}));
+                }
+            }
+            if (cfgId <= 0 && action) {
+                if (const auto* tryUsable = r.TryMethod(r.ClassOf(action), "TryGetUsableToolConfigId",
+                                                        "System.Boolean", {kToolStore, "System.Int32&"})) {
+                    std::int32_t outCfg{};
+                    if (r.Value<bool>(r.Invoke(tryUsable, action, {store, &outCfg})) && outCfg > 0) {
+                        cfgId = outCfg;
+                    }
+                }
+            }
+            return cfgId;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    static std::int32_t ReadActionToolType(rt::Runtime& r, rt::Object* action) noexcept {
+        if (!action) return -1;
+        try {
+            if (auto* f = r.TryField(r.ClassOf(action), "m_ToolTypeId", "System.Int32")) {
+                const auto val = r.Read<std::int32_t>(action, f);
+                if (val > 0) return val;
+            }
+        } catch (...) {}
+        return -1;
+    }
+
+    static std::int32_t ReadActionDamage(rt::Runtime& r, rt::Object* action) noexcept {
+        if (!action) return 0;
+        try {
+            if (auto* f = r.TryField(r.ClassOf(action), "m_Damage", "System.Int32")) {
+                const auto val = r.Read<std::int32_t>(action, f);
+                if (val > 0) return val;
+            }
+        } catch (...) {}
+        return 0;
+    }
+
+    std::int32_t ReadToolDamage(rt::Runtime& r, std::int32_t toolCfgId) noexcept {
+        if (toolCfgId <= 0) return 0;
+        if (const auto it = toolDamageCache_.find(toolCfgId); it != toolDamageCache_.end()) {
+            return it->second;
+        }
+        try {
+            if (auto* row = TableRow(r, kToolTable, kToolRow, toolCfgId)) {
+                const auto dmg = r.PropertyValue<std::int32_t>(row, "damage");
+                if (dmg > 0) {
+                    toolDamageCache_[toolCfgId] = dmg;
+                    return dmg;
+                }
+            }
+        } catch (...) {}
+        return 0;
+    }
+
+    static bool IsUnitComplete(rt::Runtime& r, rt::Object* unit) noexcept {
+        if (!unit) return false;
+        try {
+            if (const auto* getComplete = r.TryMethod(r.ClassOf(unit), "GetStateComplete", "System.Boolean")) {
+                if (r.Value<bool>(r.Invoke(getComplete, unit))) return true;
+            }
+        } catch (...) {}
+        return false;
+    }
+
+    static std::int32_t TryGetUnitFullHp(rt::Runtime& r, rt::Object* unit) noexcept {
+        if (!unit) return 0;
+        try {
+            if (const auto* getFull = r.TryMethod(r.ClassOf(unit), "GetFullHp", "System.Int32")) {
+                const auto hp = r.Value<std::int32_t>(r.Invoke(getFull, unit));
+                if (hp > 0) return hp;
+            }
+        } catch (...) {}
+        return 0;
+    }
+
+    static std::int32_t ComputeStepDamage(rt::Runtime& r, rt::Object* unit) noexcept {
+        if (!unit) return 1;
+        try {
+            const auto fullHp = TryGetUnitFullHp(r, unit);
+            std::int32_t allStep = 1;
+            if (const auto* getSteps = r.TryMethod(r.ClassOf(unit), "GetAllStep", "System.Int32")) {
+                allStep = std::max<std::int32_t>(1, r.Value<std::int32_t>(r.Invoke(getSteps, unit)));
+            }
+            if (fullHp > 0) {
+                return std::max<std::int32_t>(1, (fullHp + allStep - 1) / allStep);
+            }
+        } catch (...) {}
+        return 1;
+    }
+
+    static bool HasBreakableHitMethod(rt::Runtime& r, rt::Object* unit) noexcept {
+        if (!unit) return false;
+        auto* cls = r.ClassOf(unit);
+        return r.TryMethod(cls, "SetDamageRecord", "System.Void",
+                           {"UnityEngine.Vector3", "System.Int32", "System.Int32", "System.Int32",
+                            kWireInteractType}) != nullptr ||
+               r.TryMethod(cls, "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"}) != nullptr;
     }
 
     static NativeInteractState ReadNativeInteractState(rt::Runtime& r) noexcept {
@@ -673,7 +801,7 @@ private:
         return false;
     }
 
-    // Read-only check used by InspectButtonClick so we never swallow a click if OnDamageToDestroy cannot run.
+    // Read-only check used by InspectButtonClick so we never swallow a click if hitting the unit cannot run.
     static bool HasBreakableTarget(rt::Runtime& r, rt::Object* action, std::int32_t mapId,
                                    std::int32_t sid) noexcept {
         try {
@@ -687,7 +815,7 @@ private:
                     auto arg = candidateId;
                     auto* unit = r.Invoke(getUnit, action, {&arg});
                     if (!unit || IsUnitDisposed(r, unit)) continue;
-                    if (r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"})) {
+                    if (HasBreakableHitMethod(r, unit)) {
                         return true;
                     }
                 }
@@ -701,8 +829,7 @@ private:
                             r.TryMethod(r.ClassOf(mgr), "GetWorldMapUnit", kWorldUnit, {"System.Int32"})) {
                         auto arg = mapId;
                         if (auto* unit = r.Invoke(getUnit, mgr, {&arg}); unit && !IsUnitDisposed(r, unit)) {
-                            if (r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void",
-                                            {"UnityEngine.Vector3"})) {
+                            if (HasBreakableHitMethod(r, unit)) {
                                 return true;
                             }
                         }
@@ -722,6 +849,7 @@ private:
             }
         }
         interactNormal_ = r.Enum(kWireInteractType, "InteractNormal");
+        interactCollectTool_ = r.TryEnum(kWireInteractType, "InteractCollectTool");
         interactAttacked_ = r.Enum(kWireInteractType, "InteractAttacked");
         btnClickReason_ = r.Enum(kInteractReason, "BtnClick");
         interactVoice_ = r.TryEnum(kInteractType, "FoundVoiceOnce");
@@ -1011,7 +1139,10 @@ private:
                 const auto resolved = ResolveInteractMapId(r, obj, sid);
                 const auto animProc = r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32");
                 const std::int32_t realMapId = resolved.realMapId ? resolved.id : 0;
-                InteractEntry entry{sid, realMapId, resolved.realMapId, *pos, kind, canTrigger, animProc != -1};
+                const std::int32_t toolTypeId =
+                    (kind == GatherKind::Tool) ? ReadActionToolType(r, action) : -1;
+                InteractEntry entry{
+                    sid, realMapId, resolved.realMapId, *pos, kind, canTrigger, animProc != -1, toolTypeId};
                 scan.gatherEntries.push_back(entry);
                 if (resolved.realMapId && realMapId > 0) scan.byMapId[realMapId] = entry;
             } catch (...) {
@@ -1059,17 +1190,13 @@ private:
             c.distanceSq = DistanceSq(entry.position, playerPos);
             c.hasNativePrompt = entry.canTrigger;
             if (entry.kind == GatherKind::Tool) {
+                c.tool = entry.toolTypeId;
+                c.steps = 3;
                 if (entry.hasRealMapId && entry.mapId > 0) {
                     if (const auto meta = ResolveBreakMetaForObject(r, map, city_, entry.mapId)) {
-                        c.tool = meta->tool;
+                        if (c.tool <= 0) c.tool = meta->tool;
                         c.steps = meta->steps;
-                    } else {
-                        c.tool = -1;
-                        c.steps = 3;
                     }
-                } else {
-                    c.tool = -1;
-                    c.steps = 3;
                 }
             }
             if (entry.hasRealMapId && entry.mapId > 0) seenMapIds.insert(entry.mapId);
@@ -1307,6 +1434,7 @@ private:
         c.hasRealMapId = target.hasRealMapId;
         c.position = target.position;
         c.tool = target.tool;
+        c.toolConfig = target.toolConfig;
         c.steps = std::max<std::int32_t>(1, target.steps);
 
         BestTools tools{};
@@ -1340,17 +1468,25 @@ private:
             return false;
         }
 
-        // Type 2 (Attack) and Type 3 (Tool): always use native BreakableItem.OnDamageToDestroy per hit
-        // so the server processes every damage step and awards full gathering yields without swing lock.
+        // Type 2 (Attack) and Type 3 (Tool): resolve required gathering tool config and deliver
+        // per-hit BreakableItem.SetDamageRecord(..., InteractCollectTool) so every damage step
+        // keeps the full tool efficiency bonus without triggering the 3-hit swing animation lock.
+        std::int32_t toolConfig = c.toolConfig;
+        if (c.tool > 0 && toolConfig <= 0) {
+            if (c.tool >= 1 && c.tool <= 2 && tools.known) {
+                toolConfig = tools.ids[static_cast<std::size_t>(c.tool)];
+            } else {
+                toolConfig = ReadBestToolConfig(r, c.tool);
+            }
+        }
         if (tools.known) {
-            if (c.tool == 1 || c.tool == 2) {
-                if (tools.ids[static_cast<std::size_t>(c.tool)] <= 0) {
-                    outWarning = "Missing required gathering tool for type " + std::to_string(c.tool);
-                    const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
-                    if (key != 0) mapCooldown_[key] = now + 3.0;
-                    return false;
-                }
-            } else if (c.kind == GatherKind::Tool && c.tool < 0 && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
+            if (c.tool > 0 && toolConfig <= 0) {
+                outWarning = "Missing required gathering tool for type " + std::to_string(c.tool);
+                const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
+                if (key != 0) mapCooldown_[key] = now + 3.0;
+                return false;
+            }
+            if (c.kind == GatherKind::Tool && c.tool < 0 && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
                 outWarning = "Missing required gathering tool";
                 const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
                 if (key != 0) mapCooldown_[key] = now + 3.0;
@@ -1358,7 +1494,7 @@ private:
             }
         }
 
-        return ExecuteNativeHitBreakable(r, map, c, now);
+        return ExecuteNativeHitBreakable(r, map, c, toolConfig, now);
     }
 
     bool TryNativeInteractClick(rt::Runtime& r, std::int32_t sid, const NativeInteractState& nativeState) noexcept {
@@ -1405,7 +1541,8 @@ private:
         }
     }
 
-    bool ExecuteNativeHitBreakable(rt::Runtime& r, rt::Object* map, const Candidate& c, double now) {
+    bool ExecuteNativeHitBreakable(rt::Runtime& r, rt::Object* map, const Candidate& c, std::int32_t toolConfig,
+                                   double now) {
         const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
         if (key == 0) return false;
 
@@ -1415,10 +1552,16 @@ private:
         job.sid = c.sid;
         job.hasRealMapId = c.hasRealMapId;
         job.position = c.position;
-        job.maxHits = std::clamp(c.steps + 8, 8, 24);
-        job.deadline = now + 10.0;
+        job.tool = c.tool;
+        job.toolConfig = toolConfig;
+        job.maxHits = std::clamp(c.steps + 12, 12, 36);
+        job.deadline = now + 15.0;
 
         const auto res = DeliverNativeHit(r, job);
+        if (res == HitResult::Completed) {
+            mapCooldown_[key] = now + 15.0;
+            return true;
+        }
         if (res == HitResult::Delivered) {
             job.hitsIssued = 1;
             job.nextHitAt = now + 0.30;
@@ -1431,7 +1574,7 @@ private:
             return false;
         }
 
-        // If BreakableItem unit isn't loaded or doesn't expose OnDamageToDestroy, fall back for Type 2 only.
+        // If BreakableItem unit isn't loaded or doesn't expose a hit method, fall back for Type 2 only.
         if (c.kind == GatherKind::Attack && c.tool == 0 && c.hasRealMapId && c.mapId > 0) {
             mapCooldown_[c.mapId] = now + 4.0;
             SendTryInteract(r, map, c.mapId, 0, interactAttacked_, 0, 0, now);
@@ -1441,9 +1584,64 @@ private:
         return false;
     }
 
-    HitResult DeliverNativeHit(rt::Runtime& r, const NativeHitJob& job) noexcept {
+    HitResult InvokeBreakableHit(rt::Runtime& r, rt::Object* unit, rt::Object* action, NativeHitJob& job) {
+        if (!unit || IsUnitDisposed(r, unit)) return HitResult::NotFound;
+        if (IsUnitComplete(r, unit)) return HitResult::Completed;
+
+        std::int32_t toolTypeId = job.tool;
+        if (const auto actionTool = ReadActionToolType(r, action); actionTool > 0) {
+            toolTypeId = actionTool;
+        }
+        std::int32_t toolCfgId = job.toolConfig;
+        if (toolTypeId > 0 && toolCfgId <= 0) {
+            toolCfgId = ReadBestToolConfig(r, toolTypeId, action);
+        }
+        if (toolTypeId > 0) job.tool = toolTypeId;
+        if (toolCfgId > 0) job.toolConfig = toolCfgId;
+
+        // Primary tool-gathering path: BreakableItem.SetDamageRecord(hitPoint, damage, toolTypeId, toolCfgId,
+        // WorldObjInteractType.InteractCollectTool). Preserves full tool efficiency bonuses (axe/pickaxe ↑).
+        if (toolTypeId > 0 && toolCfgId > 0 && interactCollectTool_.has_value()) {
+            const auto* setDamage = r.TryMethod(
+                r.ClassOf(unit), "SetDamageRecord", "System.Void",
+                {"UnityEngine.Vector3", "System.Int32", "System.Int32", "System.Int32", kWireInteractType});
+            if (setDamage) {
+                std::int32_t damage = job.damage;
+                if (damage <= 0) damage = ReadToolDamage(r, toolCfgId);
+                if (damage <= 0) damage = ReadActionDamage(r, action);
+                if (damage <= 0) damage = ComputeStepDamage(r, unit);
+                if (damage <= 0) damage = 1;
+                job.damage = damage;
+
+                if (job.hitsIssued == 0) {
+                    const auto fullHp = TryGetUnitFullHp(r, unit);
+                    if (fullHp > 0 && damage > 0) {
+                        const auto needed = (fullHp + damage - 1) / damage;
+                        job.maxHits = std::max(job.maxHits, std::clamp(needed + 10, 12, 40));
+                    }
+                }
+
+                auto aim = job.position;
+                auto dmg = damage;
+                auto tType = toolTypeId;
+                auto tCfg = toolCfgId;
+                auto iType = *interactCollectTool_;
+                r.Invoke(setDamage, unit, {&aim, &dmg, &tType, &tCfg, &iType});
+                return HitResult::Delivered;
+            }
+        }
+
+        // Fallback for non-tool breakables or builds without SetDamageRecord.
+        const auto* destroy =
+            r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"});
+        if (!destroy) return HitResult::NotFound;
+        auto aim = job.position;
+        r.Invoke(destroy, unit, {&aim});
+        return HitResult::Delivered;
+    }
+
+    HitResult DeliverNativeHit(rt::Runtime& r, NativeHitJob& job) noexcept {
         // Path 1 (Preferred): Resolve BreakableItem via HitCollectionAction.GetBreakableItem / GetBreakableItemByGuid.
-        // Matches Cabbird's AutoLoot, RouteCapture, and Collectibles native mining path.
         try {
             if (auto* interactMgr = r.Invoke(r.Method(kWorld, "get_InteractMgr", kInteractMgr, {}, true))) {
                 auto* dict = r.Ref(
@@ -1488,12 +1686,8 @@ private:
                                     auto arg = candidateId;
                                     auto* unit = r.Invoke(getUnit, action, {&arg});
                                     if (!unit || IsUnitDisposed(r, unit)) continue;
-                                    const auto* destroy = r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy",
-                                                                      "System.Void", {"UnityEngine.Vector3"});
-                                    if (!destroy) continue;
-                                    auto aim = job.position;
-                                    r.Invoke(destroy, unit, {&aim});
-                                    return HitResult::Delivered;
+                                    const auto hitRes = InvokeBreakableHit(r, unit, action, job);
+                                    if (hitRes != HitResult::NotFound) return hitRes;
                                 }
                             }
                         }
@@ -1510,12 +1704,8 @@ private:
                             r.TryMethod(r.ClassOf(mgr), "GetWorldMapUnit", kWorldUnit, {"System.Int32"})) {
                         auto idArg = job.mapId;
                         if (auto* unit = r.Invoke(getUnit, mgr, {&idArg}); unit && !IsUnitDisposed(r, unit)) {
-                            if (const auto* destroy = r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void",
-                                                                  {"UnityEngine.Vector3"})) {
-                                auto aim = job.position;
-                                r.Invoke(destroy, unit, {&aim});
-                                return HitResult::Delivered;
-                            }
+                            const auto hitRes = InvokeBreakableHit(r, unit, nullptr, job);
+                            if (hitRes != HitResult::NotFound) return hitRes;
                         }
                     }
                 }
@@ -1591,7 +1781,11 @@ private:
                 }
                 if (now >= job.nextHitAt) {
                     const auto res = DeliverNativeHit(r, job);
-                    if (res == HitResult::Delivered) {
+                    if (res == HitResult::Completed) {
+                        mapCooldown_[job.key] = now + 15.0;
+                        it = pendingNativeHits_.erase(it);
+                        continue;
+                    } else if (res == HitResult::Delivered) {
                         ++job.hitsIssued;
                         job.consecutiveMisses = 0;
                         job.nextHitAt = now + 0.30;
@@ -1648,6 +1842,7 @@ private:
     bool enumsBound_{};
     std::int32_t city_{};
     std::int32_t interactNormal_{};
+    std::optional<std::int32_t> interactCollectTool_;
     std::int32_t interactAttacked_{};
     std::int32_t btnClickReason_{};
     std::optional<std::int32_t> interactVoice_;
@@ -1655,6 +1850,7 @@ private:
 
     std::map<std::string, std::int32_t, std::less<>> objectTypes_;
     std::unordered_map<std::int32_t, std::optional<BreakMeta>> spawnerMeta_;
+    std::unordered_map<std::int32_t, std::int32_t> toolDamageCache_;
     std::vector<DirectNode> directNodes_;
     std::vector<BreakableNode> breakableNodes_;
     std::map<std::pair<int, int>, std::vector<std::size_t>> directGrid_;

@@ -5,7 +5,7 @@
 - **直接采集物与掉落物**：`SimpleCollectionAction`、`Item`、`KiboEgg`、`Wumi` 及附近散落掉落物（`ItemEntity`），支持在自定义距离（1–40 米）内单次或批量范围采集。
 - **工具采集物（镐子采矿 / 斧子伐木）**：`HitCollectionAction` 与 `toolTypeID == 1 / 2` 的矿石、树木节点，自动校验背包内是否有对应工具（`CollectionToolStore`）：
   - 拦截原版 `WorldInteractManager.TryTriggerButtonClick` 跳过三下敲击动画硬直（按一下即可自由移动）。
-  - 通过原生 `BreakableItem.OnDamageToDestroy` 按 ~300ms 间隔自动补满每一次伤害阶段直至采集完成，避免跳步协议导致掉落数量缺失。
+  - 通过原生 `BreakableItem.SetDamageRecord(..., InteractCollectTool)` 携带最优采集工具（`toolTypeId`、`toolCfgId` 与 `TDCollectionTool.damage`）按 ~300ms 间隔自动补满每一次伤害阶段直至采集完成，完整保留工具效率加成（斧/镐 `↑` 加成掉落）。
 
 ## 第三方插件源安装
 
