@@ -2,7 +2,11 @@ cmake_minimum_required(VERSION 3.22)
 project(OnePressGather LANGUAGES CXX)
 
 find_package(CabbirdSDK 1 CONFIG REQUIRED)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Cabbird v1.5+ manual mapping requires the dynamic MSVC runtime (/MD).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL$<$<CONFIG:Debug>:Debug>")
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
+endif()
 
 set(plugin_manifest "${CMAKE_CURRENT_SOURCE_DIR}/plugins/OnePressGather/manifest.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${plugin_manifest}")
