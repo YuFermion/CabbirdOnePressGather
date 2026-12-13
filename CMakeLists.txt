@@ -3,7 +3,7 @@ project(OnePressGather LANGUAGES CXX)
 
 find_package(CabbirdSDK 1 CONFIG REQUIRED)
 # Cabbird v1.5+ manual mapping requires the dynamic MSVC runtime (/MD).
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL$<$<CONFIG:Debug>:Debug>")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
