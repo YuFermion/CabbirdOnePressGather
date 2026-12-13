@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -31,10 +32,11 @@ enum class GatherKind : std::uint8_t {
 struct InterceptedTarget {
     std::int32_t mapId{};
     std::int32_t sid{};
+    bool hasRealMapId{};
     rt::Vec3 position{};
-    std::int32_t tool{};
+    std::int32_t tool{-1};
     std::int32_t toolConfig{};
-    std::int32_t steps{1};
+    std::int32_t steps{3};
 };
 
 enum class ClickDecision : std::uint8_t {
@@ -55,11 +57,14 @@ public:
     static constexpr const char* kScene = "Azur.Gameplay.World.Service.SceneService";
     static constexpr const char* kMap = "Azur.Gameplay.World.Service.Map.MapService";
     static constexpr const char* kWorldMapMgr = "Azur.Gameplay.World.WorldMapMgr";
+    static constexpr const char* kWorldUnitMgr = "Azur.Gameplay.Units.WorldUnitMgr";
+    static constexpr const char* kWorldInstance = "Azur.Gameplay.Units.World.WorldInstance";
     static constexpr const char* kInteractMgr = "Azur.Gameplay.World.WorldInteract.WorldInteractManager";
     static constexpr const char* kInteractObj = "Azur.Gameplay.World.WorldInteract.WorldInteractObject";
     static constexpr const char* kInteractHost = "Azur.Gameplay.World.WorldInteract.WorldInteractHost";
     static constexpr const char* kInteractAction = "Azur.Gameplay.World.WorldInteract.WorldInteractActionBase";
     static constexpr const char* kInteractData = "Azur.Gameplay.World.WorldInteract.WorldInteractData";
+    static constexpr const char* kInteractType = "Azur.Gameplay.World.WorldInteract.InteractType";
     static constexpr const char* kInvoker = "Azur.Gameplay.World.WorldInteract.WorldInteractActionInvoker";
     static constexpr const char* kPlayerStatus = "Azur.Gameplay.World.WorldInteract.PlayerInteractStatus";
     static constexpr const char* kInteractReason =
@@ -67,6 +72,7 @@ public:
     static constexpr const char* kObjectType = "Lens.Gameplay.Modules.Azur.EWorldObjectType";
     static constexpr const char* kWireInteractType = "Protocal.Cs.WorldObjInteractType";
     static constexpr const char* kEntityMgr = "Lens.Gameplay.Modules.BigWorld.EntityManager";
+    static constexpr const char* kBattleMgr = "Lens.Gameplay.Modules.BigWorld.BattleManager";
     static constexpr const char* kEntityHandle = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
     static constexpr const char* kEntity = "Lens.Gameplay.Modules.BigWorld.Entity";
     static constexpr const char* kBaseData = "Lens.Gameplay.Modules.BigWorld.BaseData";
@@ -75,9 +81,12 @@ public:
     static constexpr const char* kBreakableUnit = "Azur.Gameplay.Units.World.BreakableItem";
     static constexpr const char* kWorldUnit = "Azur.Gameplay.Units.World.WorldUnit";
     static constexpr const char* kSimpleCollection = "Azur.Gameplay.World.WorldInteract.SimpleCollectionAction";
-    static constexpr const char* kHitCollection = "Azur.Gameplay.World.WorldInteract.HitCollectionAction";
+    static constexpr const char* kDefaultInteract = "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction";
     static constexpr const char* kAstraxiomAction = "Azur.Gameplay.World.WorldInteract.PickupAstraxiomAction";
     static constexpr const char* kBookAction = "Azur.Gameplay.World.WorldInteract.PickUpBookAction";
+
+    static constexpr double kNativePromptRadiusSq = 4.5 * 4.5;
+    static constexpr double kBurstWindowSeconds = 0.15;
 
     // Read-only inspection called from the optional TryTriggerButtonClick detour.
     // Never sends network packets or invokes interactive actions recursively.
@@ -116,35 +125,58 @@ public:
                 return result;
             }
 
-            const auto mapId = ResolveInteractMapId(r, obj, sid);
-            const auto pos = ReadInteractPos(r, obj);
+            // Do not intercept if the game's own swing animation is already in progress.
+            if (r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32") != -1) {
+                result.decision = ClickDecision::PassThroughGather;
+                return result;
+            }
+
+            const auto resolved = ResolveInteractMapId(r, obj, sid);
+            const auto pos = TryReadInteractPos(r, obj);
+            const std::int32_t realMapId = resolved.realMapId ? resolved.id : 0;
+            if (!pos || TargetKey(realMapId, sid, resolved.realMapId) == 0) {
+                result.decision = ClickDecision::PassThroughGather;
+                return result;
+            }
+
+            // Confirm a live BreakableItem with OnDamageToDestroy exists before swallowing the native click.
+            if (!HasBreakableTarget(r, action, realMapId, sid)) {
+                result.decision = ClickDecision::PassThroughGather;
+                return result;
+            }
+
             auto* world = r.Invoke(r.Method(kWorld, "get_Instance", kWorld, {}, true));
             const auto city = world ? r.PropertyValue<std::int32_t>(world, "CurWorldId") : 0;
             auto* service = r.Invoke(r.Method(kWorld, "get_service", kScene, {}, true));
             auto* map = service ? r.Ref(service, "map", kMap) : nullptr;
 
-            std::int32_t tool = 0;
+            std::int32_t tool = -1;
             std::int32_t steps = 3;
-            if (map && city > 0 && mapId > 0) {
-                if (const auto meta = ResolveBreakMetaForObject(r, map, city, mapId)) {
+            if (map && city > 0 && realMapId > 0) {
+                if (const auto meta = ResolveBreakMetaForObject(r, map, city, realMapId)) {
                     tool = meta->tool;
                     steps = meta->steps;
                 }
             }
 
             std::int32_t toolConfig = 0;
-            if (tool > 0) {
-                const auto tools = ReadBestTools(r);
-                if (tool >= 1 && tool <= 2) toolConfig = tools[static_cast<std::size_t>(tool)];
-                // If the player lacks the required pickaxe/axe, let the game show its own tip.
-                if (toolConfig <= 0) {
+            const auto tools = ReadBestTools(r);
+            if (tools.known) {
+                if (tool == 1 || tool == 2) {
+                    toolConfig = tools.ids[static_cast<std::size_t>(tool)];
+                    // If the player lacks the required pickaxe/axe, let the game show its own tip.
+                    if (toolConfig <= 0) {
+                        result.decision = ClickDecision::PassThroughGather;
+                        return result;
+                    }
+                } else if (tool < 0 && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
                     result.decision = ClickDecision::PassThroughGather;
                     return result;
                 }
             }
 
             result.decision = ClickDecision::InterceptTool;
-            result.target = {mapId, sid, pos, tool, toolConfig, steps};
+            result.target = {realMapId, sid, resolved.realMapId, *pos, tool, toolConfig, steps};
             return result;
         } catch (...) {
             result.decision = ClickDecision::PassThroughOther;
@@ -152,15 +184,14 @@ public:
         }
     }
 
-    // Per-frame Game tick: advances incremental scene scan, drives pending protocol/auto-hit tasks,
+    // Per-frame Game tick: advances incremental scene scan, drives pending native multi-hit tasks,
     // and dispatches queued intercepts or gather-key presses.
     void Tick(const CabbirdIl2CppApiV2& api, const CabbirdUnityPlayerSnapshotV1& player,
-              const Settings& settings, bool gatherKeyPressed,
+              const Settings& settings, bool gatherKeyPressed, bool nativeGatherTriggered,
               const std::vector<InterceptedTarget>& intercepted, std::int32_t skipNativeSid,
               bool nativeNonGatherJustRan, std::string& outWarning) {
         if (!PlayerValid(player)) return;
-        if (!settings.enabled && intercepted.empty() && activeReplies_.empty() &&
-            pendingProtocol_.empty() && pendingNativeHits_.empty()) {
+        if (!settings.enabled && intercepted.empty() && activeReplies_.empty() && pendingNativeHits_.empty()) {
             return;
         }
 
@@ -186,7 +217,6 @@ public:
         PruneCooldowns(now);
         PollReplies(r, now);
         StepSceneScan(r, map, city, now);
-        StepPendingProtocol(r, map, now);
         StepPendingNativeHits(r, map, now);
 
         const rt::Vec3 playerPos{
@@ -194,43 +224,105 @@ public:
             static_cast<float>(player.position[1]),
             static_cast<float>(player.position[2])};
 
+        const bool withinBurst = lastBurstAt_ >= 0.0 && (now - lastBurstAt_) < kBurstWindowSeconds;
+        if (!withinBurst) {
+            lastBurstDispatched_ = 0u;
+            lastBurstSwept_ = false;
+        }
+
+        const std::size_t budget =
+            settings.gatherAllInRange ? static_cast<std::size_t>(settings.maxPerPress) : 1u;
+
         // 1. Dispatch any Type 3 targets intercepted by the TryTriggerButtonClick hook.
+        std::size_t interceptedDispatched{};
         if (settings.enabled && settings.includeType3Tool) {
             for (const auto& target : intercepted) {
-                DispatchInterceptedTool(r, map, target, settings, now, outWarning);
+                if (DispatchInterceptedTool(r, map, target, settings, now, outWarning)) {
+                    ++interceptedDispatched;
+                }
+            }
+        }
+        if (interceptedDispatched > 0u) {
+            if (!withinBurst) {
+                lastBurstAt_ = now;
+                lastBurstDispatched_ = 0u;
+                lastBurstSwept_ = false;
+            }
+            lastBurstDispatched_ += interceptedDispatched;
+        }
+
+        // If vanilla F natively handled a close gather target (PassThroughGather), count it toward the burst.
+        const bool nativePassThroughGather = nativeGatherTriggered && intercepted.empty();
+        if (nativePassThroughGather && settings.enabled) {
+            if (!withinBurst) {
+                lastBurstAt_ = now;
+                lastBurstDispatched_ = 0u;
+                lastBurstSwept_ = false;
+            }
+            if (lastBurstDispatched_ == 0u) {
+                lastBurstDispatched_ = 1u;
             }
         }
 
-        // 2. Only scan and dispatch nearby collectibles when the gather key is pressed.
-        if (!gatherKeyPressed || !settings.enabled) return;
+        // 2. Decide whether to scan and dispatch targets in range.
+        // Run on explicit hotkey press, or when a native gather fired and gatherAllInRange is enabled
+        // so adjacent-frame ordering between the hotkey callback and TryTriggerButtonClick never drops a sweep.
+        const bool wantSweep =
+            settings.enabled && (gatherKeyPressed || (nativeGatherTriggered && settings.gatherAllInRange != 0));
+        if (!wantSweep) return;
+
+        const bool burstActiveNow = lastBurstAt_ >= 0.0 && (now - lastBurstAt_) < kBurstWindowSeconds;
+        if (burstActiveNow) {
+            if (lastBurstSwept_) return;
+            if (!settings.gatherAllInRange && lastBurstDispatched_ >= 1u) return;
+            if (lastBurstDispatched_ >= budget) return;
+        }
 
         const auto interactScan = ScanInteracts(r, playerPos, settings.gatherRange);
-        if (settings.yieldToOtherPrompts && (nativeNonGatherJustRan || interactScan.hasNativeOtherPrompt)) {
+        const bool otherPromptCloser =
+            interactScan.hasNativeOtherPrompt &&
+            interactScan.minOtherPromptDistSq < interactScan.minGatherPromptDistSq;
+        if (settings.yieldToOtherPrompts && !nativeGatherTriggered &&
+            (nativeNonGatherJustRan || otherPromptCloser)) {
             return;
         }
 
         std::vector<Candidate> candidates;
         CollectCandidates(r, map, playerPos, settings, now, interactScan, skipNativeSid, candidates);
 
-        const std::size_t budget =
-            settings.gatherAllInRange ? static_cast<std::size_t>(settings.maxPerPress) : 1u;
+        const std::size_t remainingBudget =
+            burstActiveNow ? (budget > lastBurstDispatched_ ? budget - lastBurstDispatched_ : 0u) : budget;
+        if (remainingBudget == 0u) return;
+
         std::size_t dispatched{};
+        bool yieldedOneNativeDirect = false;
         const auto tools = ReadBestTools(r);
+        const auto nativeState = ReadNativeInteractState(r);
 
         for (const auto& candidate : candidates) {
-            if (dispatched >= budget) break;
-            // If the player pressed the vanilla F key while a native Type 1 prompt is already active,
-            // the game itself handles that object natively; skip duplicating the exact same click.
+            if (dispatched >= remainingBudget) break;
+            // If the player pressed the vanilla F key while a native Type 1 prompt is already active
+            // and TryTriggerButtonClick has not yet reported skipNativeSid on this tick, yield at most
+            // ONE closest native Direct prompt to the game so we do not duplicate that single click.
             if (candidate.kind == GatherKind::Direct && candidate.hasNativePrompt &&
-                settings.gatherKey == kDefaultGatherKey &&
-                (skipNativeSid == 0 || candidate.sid == skipNativeSid)) {
-                if (!settings.gatherAllInRange) ++dispatched;
+                candidate.distanceSq <= kNativePromptRadiusSq && settings.gatherKey == kDefaultGatherKey &&
+                skipNativeSid == 0 && !yieldedOneNativeDirect) {
+                yieldedOneNativeDirect = true;
+                ++dispatched;
                 continue;
             }
-            if (ExecuteCandidate(r, map, candidate, tools, settings, now, outWarning)) {
+            if (ExecuteCandidate(r, map, candidate, tools, nativeState, now, outWarning)) {
                 ++dispatched;
             }
         }
+
+        if (!burstActiveNow) {
+            lastBurstAt_ = now;
+            lastBurstDispatched_ = dispatched;
+        } else {
+            lastBurstDispatched_ += dispatched;
+        }
+        lastBurstSwept_ = true;
     }
 
     // Must be called from the Game stop cleanup callback before Unload.
@@ -251,11 +343,6 @@ public:
             if (req && !req->inbox.Release(il2cpp)) ok = false;
         }
         activeReplies_.clear();
-        for (auto& [id, job] : pendingProtocol_) {
-            (void)id;
-            if (!job.stateReply.Release(il2cpp)) ok = false;
-        }
-        pendingProtocol_.clear();
         pendingNativeHits_.clear();
         return ok;
     }
@@ -264,6 +351,28 @@ private:
     struct BreakMeta {
         std::int32_t tool{};
         std::int32_t steps{1};
+    };
+
+    struct ResolvedMapId {
+        std::int32_t id{};
+        bool realMapId{};
+    };
+
+    struct BestTools {
+        bool known{};
+        std::array<std::int32_t, 3> ids{};
+    };
+
+    struct NativeInteractState {
+        std::int32_t playerStatus{};
+        bool battle{};
+        bool valid{};
+    };
+
+    enum class HitResult : std::uint8_t {
+        Delivered = 0,
+        Busy = 1,
+        NotFound = 2
     };
 
     struct DirectNode {
@@ -280,16 +389,10 @@ private:
         bool playable{};
     };
 
-    struct ServerState {
-        bool complete{};
-        bool present{};
-        std::uint32_t step{};
-        std::uint32_t hp{};
-    };
-
     struct InteractEntry {
         std::int32_t sid{};
         std::int32_t mapId{};
+        bool hasRealMapId{};
         rt::Vec3 position{};
         GatherKind kind{GatherKind::None};
         bool canTrigger{};
@@ -298,6 +401,8 @@ private:
 
     struct InteractScan {
         bool hasNativeOtherPrompt{};
+        double minOtherPromptDistSq{std::numeric_limits<double>::infinity()};
+        double minGatherPromptDistSq{std::numeric_limits<double>::infinity()};
         std::vector<InteractEntry> gatherEntries;
         std::unordered_map<std::int32_t, InteractEntry> byMapId;
     };
@@ -306,11 +411,12 @@ private:
         GatherKind kind{GatherKind::None};
         std::int32_t mapId{};
         std::int32_t sid{};
+        bool hasRealMapId{};
         std::int32_t entityId{};
         std::int32_t configId{};
         rt::Vec3 position{};
         double distanceSq{};
-        std::int32_t tool{};
+        std::int32_t tool{-1};
         std::int32_t steps{1};
         bool playable{};
         bool hasNativePrompt{};
@@ -319,44 +425,25 @@ private:
 
     struct ReplyTask {
         std::int32_t mapId{};
-        rt::Vec3 position{};
-        GatherKind kind{GatherKind::None};
-        std::int32_t tool{};
-        std::int32_t toolConfig{};
-        std::int32_t steps{1};
-        bool allowFallbackState{};
         double sentAt{};
         rt::ReplyInbox inbox;
     };
 
-    struct ProtocolJob {
-        std::int32_t mapId{};
-        rt::Vec3 position{};
-        std::int32_t tool{};
-        std::int32_t toolConfig{};
-        std::int32_t steps{1};
-        double readyAt{};
-        double startedAt{};
-        double lastStateSentAt{};
-        int stateRetries{};
-        rt::ReplyInbox stateReply;
-    };
-
     struct NativeHitJob {
+        std::int32_t key{};
         std::int32_t mapId{};
         std::int32_t sid{};
+        bool hasRealMapId{};
         rt::Vec3 position{};
-        std::int32_t tool{};
-        std::int32_t toolConfig{};
-        std::int32_t maxHits{5};
+        std::int32_t maxHits{12};
         std::int32_t hitsIssued{};
+        std::int32_t consecutiveMisses{};
         double nextHitAt{};
         double deadline{};
     };
 
     struct ScanWork {
         bool active{};
-        bool buildingBreakable{};
         std::size_t typeIndex{};
         std::size_t idIndex{};
         std::vector<std::int32_t> currentIds;
@@ -365,6 +452,12 @@ private:
         std::set<std::int32_t> seenDirect;
         std::set<std::int32_t> seenBreakable;
     };
+
+    static std::int32_t TargetKey(std::int32_t mapId, std::int32_t sid, bool hasRealMapId) noexcept {
+        if (hasRealMapId && mapId > 0) return mapId;
+        if (sid > 0) return -sid;
+        return mapId;
+    }
 
     static bool PlayerValid(const CabbirdUnityPlayerSnapshotV1& player) noexcept {
         return (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) != 0u &&
@@ -396,7 +489,8 @@ private:
     }
 
     static bool WorldReady(rt::Runtime& r) {
-        if (const auto* inLoading = r.TryMethod("Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean", {}, true)) {
+        if (const auto* inLoading =
+                r.TryMethod("Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean", {}, true)) {
             if (r.Value<bool>(r.Invoke(inLoading))) return false;
         }
         auto* world = r.Invoke(r.Method(kWorld, "get_Instance", kWorld, {}, true));
@@ -429,26 +523,78 @@ private:
         return r.PropertyValue<std::int32_t>(row, "id") == id ? row : nullptr;
     }
 
-    static rt::Vec3 ReadVector3(rt::Runtime& r, rt::Object* boxed) {
-        rt::Require(boxed != nullptr, "Vector3 object is null");
-        const auto vec = r.Value<rt::Vec3>(boxed, "UnityEngine.Vector3");
-        rt::Require(ValidPos(vec), "Vector3 position is invalid");
-        return vec;
-    }
-
-    static rt::Vec3 ReadInteractPos(rt::Runtime& r, rt::Object* obj) {
-        return ReadVector3(r, r.Invoke(r.Method(kInteractObj, "GetWorldPosition", "UnityEngine.Vector3"), obj));
-    }
-
-    static std::int32_t ResolveInteractMapId(rt::Runtime& r, rt::Object* obj, std::int32_t fallbackSid) {
-        if (auto* host = r.Invoke(r.Method(kInteractObj, "get_Host", kInteractHost), obj)) {
-            if (auto* entity = r.Invoke(r.Method(kInteractHost, "GetWorldEntity", kWorldEntity), host)) {
-                const auto guid = r.Value<std::int32_t>(
-                    r.Invoke(r.Method(kWorldEntity, "GetWorldGuid", "System.Int32"), entity));
-                if (guid > 0) return guid;
-            }
+    static std::optional<rt::Vec3> TryReadVector3(const rt::Runtime& r, rt::Object* boxed) noexcept {
+        if (!boxed) return std::nullopt;
+        try {
+            const auto vec = r.Value<rt::Vec3>(boxed, "UnityEngine.Vector3");
+            if (!ValidPos(vec)) return std::nullopt;
+            return vec;
+        } catch (...) {
+            return std::nullopt;
         }
-        return fallbackSid;
+    }
+
+    static std::optional<rt::Vec3> TryReadInteractPos(rt::Runtime& r, rt::Object* obj) noexcept {
+        if (!obj) return std::nullopt;
+        try {
+            return TryReadVector3(r, r.Invoke(r.Method(kInteractObj, "GetWorldPosition", "UnityEngine.Vector3"), obj));
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    static ResolvedMapId ResolveInteractMapId(rt::Runtime& r, rt::Object* obj, std::int32_t fallbackSid) noexcept {
+        try {
+            auto* host = r.Invoke(r.Method(kInteractObj, "get_Host", kInteractHost), obj);
+            if (!host) return {fallbackSid, false};
+
+            // Path 1: WorldEntity.GetWorldGuid()
+            try {
+                if (auto* entity = r.Invoke(r.Method(kInteractHost, "GetWorldEntity", kWorldEntity), host)) {
+                    const auto guid = r.Value<std::int32_t>(
+                        r.Invoke(r.Method(kWorldEntity, "GetWorldGuid", "System.Int32"), entity));
+                    if (guid > 0) return {guid, true};
+                }
+            } catch (...) {}
+
+            // Path 2: WorldInteractHost.m_Go -> WorldInstance.worldUnitID -> WorldUnitMgr.GetWorldUnit -> WorldMapId
+            try {
+                if (auto* goField = r.TryField(r.ClassOf(host), "m_Go", "UnityEngine.GameObject")) {
+                    if (auto* go = r.Read<rt::Object*>(host, goField)) {
+                        if (auto* wiCls = r.TryClass(kWorldInstance)) {
+                            const auto* getComp = r.TryMethod(r.ClassOf(go), "GetComponentInParent",
+                                                              "UnityEngine.Component",
+                                                              {"System.Type", "System.Boolean"});
+                            if (getComp) {
+                                auto* wiType = r.SystemType(wiCls);
+                                bool inactive = true;
+                                if (auto* inst = r.Invoke(getComp, go, {wiType, &inactive}); inst && r.Is(inst, wiCls)) {
+                                    const auto unitId = r.PropertyValue<std::uint64_t>(inst, "worldUnitID");
+                                    if (unitId > 0u) {
+                                        if (const auto* getUnitMgr =
+                                                r.TryMethod(kWorld, "get_worldUnitMgr", kWorldUnitMgr, {}, true)) {
+                                            if (auto* unitMgr = r.Invoke(getUnitMgr)) {
+                                                if (const auto* getUnit = r.TryMethod(r.ClassOf(unitMgr),
+                                                                                      "GetWorldUnit", kWorldUnit,
+                                                                                      {"System.UInt64"})) {
+                                                    auto arg = unitId;
+                                                    if (auto* unit = r.Invoke(getUnit, unitMgr, {&arg})) {
+                                                        const auto mapId =
+                                                            r.PropertyValue<std::int32_t>(unit, "WorldMapId");
+                                                        if (mapId > 0) return {mapId, true};
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (...) {}
+        } catch (...) {}
+        return {fallbackSid, false};
     }
 
     static rt::Object* LookupInteractBySid(rt::Runtime& r, rt::Object* dict, std::int32_t sid) {
@@ -463,20 +609,47 @@ private:
         return found ? r.Keep(found) : nullptr;
     }
 
-    static std::array<std::int32_t, 3> ReadBestTools(rt::Runtime& r) {
-        std::array<std::int32_t, 3> tools{};
-        const auto* getStore = r.TryMethod("Lens.Gameplay.UI.CollectionToolStore", "GetStore",
-                                           "Lens.Gameplay.UI.CollectionToolStore", {}, true);
-        if (!getStore) return tools;
-        auto* store = r.Invoke(getStore);
-        if (!store) return tools;
-        const auto* getBest = r.TryMethod(r.ClassOf(store), "GetBestToolConfigId", "System.Int32", {"System.Int32"});
-        if (!getBest) return tools;
-        for (std::int32_t tool : {1, 2}) {
-            auto arg = tool;
-            tools[static_cast<std::size_t>(tool)] = r.Value<std::int32_t>(r.Invoke(getBest, store, {&arg}));
-        }
+    static BestTools ReadBestTools(rt::Runtime& r) noexcept {
+        BestTools tools{};
+        try {
+            const auto* getStore = r.TryMethod("Lens.Gameplay.UI.CollectionToolStore", "GetStore",
+                                               "Lens.Gameplay.UI.CollectionToolStore", {}, true);
+            if (!getStore) return tools;
+            auto* store = r.Invoke(getStore);
+            if (!store) return tools;
+            const auto* getBest =
+                r.TryMethod(r.ClassOf(store), "GetBestToolConfigId", "System.Int32", {"System.Int32"});
+            if (!getBest) return tools;
+            for (std::int32_t tool : {1, 2}) {
+                auto arg = tool;
+                tools.ids[static_cast<std::size_t>(tool)] =
+                    r.Value<std::int32_t>(r.Invoke(getBest, store, {&arg}));
+            }
+            tools.known = true;
+        } catch (...) {}
         return tools;
+    }
+
+    static NativeInteractState ReadNativeInteractState(rt::Runtime& r) noexcept {
+        NativeInteractState state{};
+        try {
+            const auto* getStatus = r.TryMethod(kInvoker, "GetPlayerStatus", kPlayerStatus, {}, true);
+            const auto* getCtrl = r.TryMethod(kEntityMgr, "get_ControllingEntity", kEntityHandle, {}, true);
+            const auto* inBattle = r.TryMethod(kBattleMgr, "IsInBattle", "System.Boolean", {kEntityHandle}, true);
+            if (!getStatus || !getCtrl || !inBattle) return state;
+
+            state.playerStatus = r.Value<std::int32_t>(r.Invoke(getStatus), kPlayerStatus);
+            auto* entity = r.Invoke(getCtrl);
+            if (!entity) return state;
+            void* arg = entity;
+            auto* cls = r.ClassOf(entity);
+            if (cls && r.Api().il2cpp_class_is_valuetype(cls)) {
+                arg = r.Payload(entity);
+            }
+            state.battle = r.Value<bool>(r.Invoke(inBattle, nullptr, {arg}));
+            state.valid = true;
+        } catch (...) {}
+        return state;
     }
 
     static bool IsObjectActive(rt::Runtime& r, rt::Object* map, std::int32_t id) {
@@ -490,18 +663,54 @@ private:
             r.Invoke(r.Method(kMap, "IsObjectComplete", "System.Boolean", {"System.Int32"}), map, {&arg}));
     }
 
-    static ServerState ReadServerState(rt::Runtime& r, rt::Object* map, std::int32_t id) {
-        auto arg = id;
-        auto* data = r.Invoke(
-            r.Method(kMap, "GetServerData", "Azur.Gameplay.World.Service.Map.ObjectServerData", {"System.Int32"}),
-            map, {&arg});
-        if (!data) return {IsObjectComplete(r, map, id), false, 0u, 0u};
-        auto* state = r.FieldBox(data, "stateData", "Azur.Gameplay.World.Service.Map.CommonState.StateData");
-        return {
-            r.Read<bool>(data, "complete", "System.Boolean"),
-            true,
-            r.Read<std::uint32_t>(state, "step", "System.UInt32"),
-            r.Read<std::uint32_t>(state, "curHp", "System.UInt32")};
+    static bool IsUnitDisposed(rt::Runtime& r, rt::Object* unit) noexcept {
+        if (!unit) return true;
+        try {
+            if (const auto* isDisp = r.TryMethod(r.ClassOf(unit), "IsDispose", "System.Boolean")) {
+                return r.Value<bool>(r.Invoke(isDisp, unit));
+            }
+        } catch (...) {}
+        return false;
+    }
+
+    // Read-only check used by InspectButtonClick so we never swallow a click if OnDamageToDestroy cannot run.
+    static bool HasBreakableTarget(rt::Runtime& r, rt::Object* action, std::int32_t mapId,
+                                   std::int32_t sid) noexcept {
+        try {
+            std::array<std::int32_t, 2> ids{mapId, sid};
+            for (const auto candidateId : ids) {
+                if (candidateId <= 0) continue;
+                for (const char* getter : {"GetBreakableItem", "GetBreakableItemByGuid"}) {
+                    const auto* getUnit =
+                        r.TryMethod(r.ClassOf(action), getter, kBreakableUnit, {"System.Int32"});
+                    if (!getUnit) continue;
+                    auto arg = candidateId;
+                    auto* unit = r.Invoke(getUnit, action, {&arg});
+                    if (!unit || IsUnitDisposed(r, unit)) continue;
+                    if (r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"})) {
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {}
+
+        if (mapId > 0) {
+            try {
+                if (auto* mgr = r.Invoke(r.Method(kWorld, "get_WorldMapMgr", kWorldMapMgr, {}, true))) {
+                    if (const auto* getUnit =
+                            r.TryMethod(r.ClassOf(mgr), "GetWorldMapUnit", kWorldUnit, {"System.Int32"})) {
+                        auto arg = mapId;
+                        if (auto* unit = r.Invoke(getUnit, mgr, {&arg}); unit && !IsUnitDisposed(r, unit)) {
+                            if (r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void",
+                                            {"UnityEngine.Vector3"})) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+        return false;
     }
 
     void BindEnums(rt::Runtime& r) {
@@ -513,11 +722,10 @@ private:
             }
         }
         interactNormal_ = r.Enum(kWireInteractType, "InteractNormal");
-        interactCollectTool_ = r.Enum(kWireInteractType, "InteractCollectTool");
         interactAttacked_ = r.Enum(kWireInteractType, "InteractAttacked");
         btnClickReason_ = r.Enum(kInteractReason, "BtnClick");
-        protoWorldObjInteract_ = r.TryEnum("Protocal.ProtoID.CSProtoIDType", "CSProtoWorldObjInteract").value_or(0);
-        netChannelMain_ = r.TryEnum("Lens.Framework.Managers.NetChannel", "Main").value_or(0);
+        interactVoice_ = r.TryEnum(kInteractType, "FoundVoiceOnce");
+        interactBook_ = r.TryEnum(kInteractType, "pickUpBook");
         enumsBound_ = true;
     }
 
@@ -559,60 +767,66 @@ private:
 
     std::optional<BreakMeta> ResolveBreakMetaForObject(rt::Runtime& r, rt::Object* map, std::int32_t city,
                                                        std::int32_t mapId) {
+        if (mapId <= 0) return std::nullopt;
         if (const auto it = breakableById_.find(mapId); it != breakableById_.end()) {
             const auto& node = breakableNodes_[it->second];
             return BreakMeta{node.tool, node.steps};
         }
-        auto idArg = mapId;
-        auto cityArg = city;
-        auto* row = r.Invoke(
-            r.Method("Azur.Gameplay.Table.TDWorldmapTable", "GetData", "Azur.Gameplay.Table.TDWorldmap",
-                     {"System.Int32", "System.Int32"}, true),
-            nullptr, {&idArg, &cityArg});
-        std::int32_t spawnerId{};
-        if (row && r.PropertyValue<std::int32_t>(row, "id") == mapId &&
-            r.PropertyValue<std::int32_t>(row, "cityId") == city) {
-            spawnerId = r.PropertyValue<std::int32_t>(row, "spawnerId");
-        } else if (const auto* getDyn = r.TryMethod(kMap, "GetDynamicData",
-                                                    "Azur.Gameplay.Table.WorldMapObjCfgData", {"System.Int32"})) {
-            auto* dyn = r.Invoke(getDyn, map, {&idArg});
-            if (dyn && r.Read<std::int32_t>(dyn, "worldMapId", "System.Int32") == mapId &&
-                r.Read<std::int32_t>(dyn, "mapId", "System.Int32") == city) {
-                spawnerId = r.Read<std::int32_t>(dyn, "spawnerId", "System.Int32");
+        try {
+            auto idArg = mapId;
+            auto cityArg = city;
+            auto* row = r.Invoke(
+                r.Method("Azur.Gameplay.Table.TDWorldmapTable", "GetData", "Azur.Gameplay.Table.TDWorldmap",
+                         {"System.Int32", "System.Int32"}, true),
+                nullptr, {&idArg, &cityArg});
+            std::int32_t spawnerId{};
+            if (row && r.PropertyValue<std::int32_t>(row, "id") == mapId &&
+                r.PropertyValue<std::int32_t>(row, "cityId") == city) {
+                spawnerId = r.PropertyValue<std::int32_t>(row, "spawnerId");
+            } else if (const auto* getDyn = r.TryMethod(kMap, "GetDynamicData",
+                                                        "Azur.Gameplay.Table.WorldMapObjCfgData", {"System.Int32"})) {
+                auto* dyn = r.Invoke(getDyn, map, {&idArg});
+                if (dyn && r.Read<std::int32_t>(dyn, "worldMapId", "System.Int32") == mapId &&
+                    r.Read<std::int32_t>(dyn, "mapId", "System.Int32") == city) {
+                    spawnerId = r.Read<std::int32_t>(dyn, "spawnerId", "System.Int32");
+                }
             }
+            return BreakMetaBySpawner(r, spawnerId);
+        } catch (...) {
+            return std::nullopt;
         }
-        return BreakMetaBySpawner(r, spawnerId);
     }
 
     void StartSceneScan(rt::Runtime& r, rt::Object* map) {
         scan_ = {};
         scan_.active = true;
-        scan_.buildingBreakable = false;
         scan_.typeIndex = 0u;
         scan_.idIndex = 0u;
 
         // Also capture respawning KiboEggs from reborn positions if exposed.
-        if (const auto eggIt = objectTypes_.find("KiboEgg"); eggIt != objectTypes_.end()) {
-            const auto* reborn = r.TryMethod(kMap, "GetObjectsIdByTypeFromRebornPos",
-                                             "System.Collections.Generic.List<System.Int32>", {kObjectType});
-            auto* mgr = r.Invoke(r.Method(kWorld, "get_WorldMapMgr", kWorldMapMgr, {}, true));
-            const auto* createPos =
-                mgr ? r.TryMethod(r.ClassOf(mgr), "GetWorldMapCreatePos", "System.Boolean",
-                                  {"System.Int32", "UnityEngine.Vector3&"})
-                    : nullptr;
-            if (reborn && createPos) {
-                auto typeArg = eggIt->second;
-                for (const auto id : r.Ints(r.Invoke(reborn, map, {&typeArg}))) {
-                    if (id <= 0 || !scan_.seenDirect.insert(id).second) continue;
-                    auto wanted = id;
-                    rt::Vec3 pt{};
-                    if (r.Value<bool>(r.Invoke(createPos, mgr, {&wanted, &pt})) && ValidPos(pt) &&
-                        !(pt.x == 0.0f && pt.y == 0.0f && pt.z == 0.0f)) {
-                        scan_.nextDirect.push_back({id, pt, true});
+        try {
+            if (const auto eggIt = objectTypes_.find("KiboEgg"); eggIt != objectTypes_.end()) {
+                const auto* reborn = r.TryMethod(kMap, "GetObjectsIdByTypeFromRebornPos",
+                                                 "System.Collections.Generic.List<System.Int32>", {kObjectType});
+                auto* mgr = r.Invoke(r.Method(kWorld, "get_WorldMapMgr", kWorldMapMgr, {}, true));
+                const auto* createPos =
+                    mgr ? r.TryMethod(r.ClassOf(mgr), "GetWorldMapCreatePos", "System.Boolean",
+                                      {"System.Int32", "UnityEngine.Vector3&"})
+                        : nullptr;
+                if (reborn && createPos) {
+                    auto typeArg = eggIt->second;
+                    for (const auto id : r.Ints(r.Invoke(reborn, map, {&typeArg}))) {
+                        if (id <= 0 || !scan_.seenDirect.insert(id).second) continue;
+                        auto wanted = id;
+                        rt::Vec3 pt{};
+                        if (r.Value<bool>(r.Invoke(createPos, mgr, {&wanted, &pt})) && ValidPos(pt) &&
+                            !(pt.x == 0.0f && pt.y == 0.0f && pt.z == 0.0f)) {
+                            scan_.nextDirect.push_back({id, pt, true});
+                        }
                     }
                 }
             }
-        }
+        } catch (...) {}
     }
 
     void StepSceneScan(rt::Runtime& r, rt::Object* map, std::int32_t city, double now) {
@@ -637,13 +851,17 @@ private:
                     ++scan_.typeIndex;
                     continue;
                 }
-                auto cityArg = city;
-                auto typeArg = found->second;
-                auto* list = r.Invoke(
-                    r.Method(kMap, "GetObjectsIdByType", "System.Collections.Generic.List<System.Int32>",
-                             {"System.Int32", kObjectType}),
-                    map, {&cityArg, &typeArg});
-                scan_.currentIds = r.Ints(list);
+                try {
+                    auto cityArg = city;
+                    auto typeArg = found->second;
+                    auto* list = r.Invoke(
+                        r.Method(kMap, "GetObjectsIdByType", "System.Collections.Generic.List<System.Int32>",
+                                 {"System.Int32", kObjectType}),
+                        map, {&cityArg, &typeArg});
+                    scan_.currentIds = r.Ints(list);
+                } catch (...) {
+                    scan_.currentIds.clear();
+                }
                 if (scan_.currentIds.empty()) {
                     ++scan_.typeIndex;
                     continue;
@@ -655,42 +873,43 @@ private:
                 ++budget;
                 if (id <= 0) continue;
 
-                rt::Vec3 pos{};
-                std::int32_t spawnerId{};
-                bool foundPos = false;
+                try {
+                    std::optional<rt::Vec3> pos;
+                    std::int32_t spawnerId{};
 
-                auto idArg = id;
-                auto cityArg = city;
-                auto* row = r.Invoke(
-                    r.Method("Azur.Gameplay.Table.TDWorldmapTable", "GetData", "Azur.Gameplay.Table.TDWorldmap",
-                             {"System.Int32", "System.Int32"}, true),
-                    nullptr, {&idArg, &cityArg});
-                if (row && r.PropertyValue<std::int32_t>(row, "id") == id &&
-                    r.PropertyValue<std::int32_t>(row, "cityId") == city) {
-                    pos = ReadVector3(r, r.GetProperty(row, "Position", "UnityEngine.Vector3"));
-                    spawnerId = r.PropertyValue<std::int32_t>(row, "spawnerId");
-                    foundPos = true;
-                } else if (const auto* getDyn = r.TryMethod(kMap, "GetDynamicData",
-                                                            "Azur.Gameplay.Table.WorldMapObjCfgData",
-                                                            {"System.Int32"})) {
-                    auto* dyn = r.Invoke(getDyn, map, {&idArg});
-                    if (dyn && r.Read<std::int32_t>(dyn, "worldMapId", "System.Int32") == id &&
-                        r.Read<std::int32_t>(dyn, "mapId", "System.Int32") == city) {
-                        pos = ReadVector3(r, r.FieldBox(dyn, "pos", "UnityEngine.Vector3"));
-                        spawnerId = r.Read<std::int32_t>(dyn, "spawnerId", "System.Int32");
-                        foundPos = true;
+                    auto idArg = id;
+                    auto cityArg = city;
+                    auto* row = r.Invoke(
+                        r.Method("Azur.Gameplay.Table.TDWorldmapTable", "GetData", "Azur.Gameplay.Table.TDWorldmap",
+                                 {"System.Int32", "System.Int32"}, true),
+                        nullptr, {&idArg, &cityArg});
+                    if (row && r.PropertyValue<std::int32_t>(row, "id") == id &&
+                        r.PropertyValue<std::int32_t>(row, "cityId") == city) {
+                        pos = TryReadVector3(r, r.GetProperty(row, "Position", "UnityEngine.Vector3"));
+                        spawnerId = r.PropertyValue<std::int32_t>(row, "spawnerId");
+                    } else if (const auto* getDyn = r.TryMethod(kMap, "GetDynamicData",
+                                                                "Azur.Gameplay.Table.WorldMapObjCfgData",
+                                                                {"System.Int32"})) {
+                        auto* dyn = r.Invoke(getDyn, map, {&idArg});
+                        if (dyn && r.Read<std::int32_t>(dyn, "worldMapId", "System.Int32") == id &&
+                            r.Read<std::int32_t>(dyn, "mapId", "System.Int32") == city) {
+                            pos = TryReadVector3(r, r.FieldBox(dyn, "pos", "UnityEngine.Vector3"));
+                            spawnerId = r.Read<std::int32_t>(dyn, "spawnerId", "System.Int32");
+                        }
                     }
-                }
-                if (!foundPos || !ValidPos(pos)) continue;
+                    if (!pos) continue;
 
-                if (isBreakable) {
-                    if (!scan_.seenBreakable.insert(id).second) continue;
-                    const auto meta = BreakMetaBySpawner(r, spawnerId);
-                    if (!meta) continue;
-                    scan_.nextBreakable.push_back({id, pos, meta->tool, meta->steps, isPlayable});
-                } else {
-                    if (!scan_.seenDirect.insert(id).second) continue;
-                    scan_.nextDirect.push_back({id, pos, false});
+                    if (isBreakable) {
+                        if (!scan_.seenBreakable.insert(id).second) continue;
+                        const auto meta = BreakMetaBySpawner(r, spawnerId);
+                        if (!meta) continue;
+                        scan_.nextBreakable.push_back({id, *pos, meta->tool, meta->steps, isPlayable});
+                    } else {
+                        if (!scan_.seenDirect.insert(id).second) continue;
+                        scan_.nextDirect.push_back({id, *pos, false});
+                    }
+                } catch (...) {
+                    continue;
                 }
             }
 
@@ -731,35 +950,73 @@ private:
             "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>");
         if (!dict) return scan;
 
+        const auto* getInteractType = r.TryMethod(kInteractObj, "GetInteractType", kInteractType);
+
         for (auto* obj : r.Items(dict, 4096u)) {
             if (!obj) continue;
-            if (!r.PropertyValue<bool>(obj, "IsEnabled")) continue;
-            const bool canTrigger = r.PropertyValue<bool>(obj, "CanTrigger");
-            auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
-            if (!action) continue;
-            const auto actionName = r.TypeName(action);
+            try {
+                if (!r.PropertyValue<bool>(obj, "IsEnabled")) continue;
+                const bool canTrigger = r.PropertyValue<bool>(obj, "CanTrigger");
+                auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
+                if (!action) continue;
+                const auto actionName = r.TypeName(action);
 
-            GatherKind kind = GatherKind::None;
-            if (actionName == kSimpleCollection) {
-                kind = GatherKind::Direct;
-            } else if (actionName.ends_with(".HitCollectionAction")) {
-                kind = GatherKind::Tool;
-            } else {
-                // Any enabled, currently triggerable non-gather interact (NPC, chest, waypoint, etc.)
-                // flags yield-to-other-prompts so pressing F does not hijack dialogues or menus.
-                if (canTrigger) scan.hasNativeOtherPrompt = true;
+                const auto pos = TryReadInteractPos(r, obj);
+                if (!pos) continue;
+                const double distSq = DistanceSq(*pos, playerPos);
+
+                GatherKind kind = GatherKind::None;
+                if (actionName == kSimpleCollection) {
+                    kind = GatherKind::Direct;
+                } else if (actionName.ends_with(".HitCollectionAction")) {
+                    kind = GatherKind::Tool;
+                } else {
+                    // Only treat an object as a competing native prompt when it is genuinely triggerable
+                    // within vanilla interaction reach and is not a passive AOI hint/voice/pickup trigger.
+                    if (!canTrigger || distSq > kNativePromptRadiusSq) continue;
+                    if (actionName == kAstraxiomAction || actionName == kBookAction ||
+                        actionName.ends_with(".ChestTipsAction") ||
+                        actionName.find("Tips") != std::string::npos ||
+                        actionName.find("Voice") != std::string::npos) {
+                        continue;
+                    }
+                    if (getInteractType) {
+                        const auto iType = r.Value<std::int32_t>(r.Invoke(getInteractType, obj), kInteractType);
+                        if ((interactVoice_ && iType == *interactVoice_) ||
+                            (interactBook_ && iType == *interactBook_)) {
+                            continue;
+                        }
+                    }
+                    if (actionName == kDefaultInteract &&
+                        !r.PropertyValue<bool>(obj, "HasInteractionAction")) {
+                        continue;
+                    }
+                    auto* host = r.Invoke(r.Method(kInteractObj, "get_Host", kInteractHost), obj);
+                    if (!host ||
+                        !r.Value<bool>(r.Invoke(r.Method(kInteractHost, "IsHostValid", "System.Boolean"), host))) {
+                        continue;
+                    }
+                    scan.hasNativeOtherPrompt = true;
+                    if (distSq < scan.minOtherPromptDistSq) scan.minOtherPromptDistSq = distSq;
+                    continue;
+                }
+
+                if (canTrigger && distSq <= kNativePromptRadiusSq && distSq < scan.minGatherPromptDistSq) {
+                    scan.minGatherPromptDistSq = distSq;
+                }
+                if (distSq > rangeSq) continue;
+
+                const auto sid =
+                    r.Value<std::int32_t>(r.Invoke(r.Method(kInteractObj, "GetSID", "System.Int32"), obj));
+                const auto resolved = ResolveInteractMapId(r, obj, sid);
+                const auto animProc = r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32");
+                const std::int32_t realMapId = resolved.realMapId ? resolved.id : 0;
+                InteractEntry entry{sid, realMapId, resolved.realMapId, *pos, kind, canTrigger, animProc != -1};
+                scan.gatherEntries.push_back(entry);
+                if (resolved.realMapId && realMapId > 0) scan.byMapId[realMapId] = entry;
+            } catch (...) {
                 continue;
             }
-
-            const auto pos = ReadInteractPos(r, obj);
-            if (DistanceSq(pos, playerPos) > rangeSq) continue;
-
-            const auto sid = r.Value<std::int32_t>(r.Invoke(r.Method(kInteractObj, "GetSID", "System.Int32"), obj));
-            const auto mapId = ResolveInteractMapId(r, obj, sid);
-            const auto animProc = r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32");
-            InteractEntry entry{sid, mapId, pos, kind, canTrigger, animProc != -1};
-            scan.gatherEntries.push_back(entry);
-            if (mapId > 0) scan.byMapId[mapId] = entry;
         }
         return scan;
     }
@@ -773,11 +1030,12 @@ private:
         const int cx = CellCoord(playerPos.x);
         const int cz = CellCoord(playerPos.z);
         std::set<std::int32_t> seenMapIds;
+        std::set<std::int32_t> seenSids;
 
-        const auto onCooldown = [&](std::int32_t mapId) {
-            if (mapId <= 0) return false;
-            if (pendingProtocol_.contains(mapId) || pendingNativeHits_.contains(mapId)) return true;
-            const auto it = mapCooldown_.find(mapId);
+        const auto onCooldown = [&](std::int32_t key) {
+            if (key == 0) return false;
+            if (pendingNativeHits_.contains(key)) return true;
+            const auto it = mapCooldown_.find(key);
             return it != mapCooldown_.end() && it->second > now;
         };
 
@@ -786,29 +1044,36 @@ private:
             if (entry.animBusy) continue;
             if (entry.kind == GatherKind::Direct && !settings.includeType1Direct) continue;
             if (entry.kind == GatherKind::Tool && !settings.includeType3Tool) continue;
-            if (entry.mapId > 0 && onCooldown(entry.mapId)) continue;
-            if (entry.sid > 0 && skipNativeSid != 0 && entry.sid == skipNativeSid && settings.gatherAllInRange) {
-                continue;
-            }
-            if (entry.mapId > 0 && IsObjectComplete(r, map, entry.mapId)) continue;
+            if (entry.sid > 0 && skipNativeSid != 0 && entry.sid == skipNativeSid) continue;
+
+            const auto key = TargetKey(entry.mapId, entry.sid, entry.hasRealMapId);
+            if (key == 0 || onCooldown(key)) continue;
+            if (entry.hasRealMapId && entry.mapId > 0 && IsObjectComplete(r, map, entry.mapId)) continue;
 
             Candidate c{};
             c.kind = entry.kind;
             c.mapId = entry.mapId;
             c.sid = entry.sid;
+            c.hasRealMapId = entry.hasRealMapId;
             c.position = entry.position;
             c.distanceSq = DistanceSq(entry.position, playerPos);
             c.hasNativePrompt = entry.canTrigger;
-            if (entry.kind == GatherKind::Tool && entry.mapId > 0) {
-                if (const auto meta = ResolveBreakMetaForObject(r, map, city_, entry.mapId)) {
-                    c.tool = meta->tool;
-                    c.steps = meta->steps;
+            if (entry.kind == GatherKind::Tool) {
+                if (entry.hasRealMapId && entry.mapId > 0) {
+                    if (const auto meta = ResolveBreakMetaForObject(r, map, city_, entry.mapId)) {
+                        c.tool = meta->tool;
+                        c.steps = meta->steps;
+                    } else {
+                        c.tool = -1;
+                        c.steps = 3;
+                    }
                 } else {
-                    c.tool = 1;
+                    c.tool = -1;
                     c.steps = 3;
                 }
             }
-            if (entry.mapId > 0) seenMapIds.insert(entry.mapId);
+            if (entry.hasRealMapId && entry.mapId > 0) seenMapIds.insert(entry.mapId);
+            if (entry.sid > 0) seenSids.insert(entry.sid);
             out.push_back(c);
         }
 
@@ -829,12 +1094,17 @@ private:
                         Candidate c{};
                         c.kind = GatherKind::Direct;
                         c.mapId = node.id;
+                        c.hasRealMapId = true;
                         c.position = node.position;
                         c.distanceSq = d2;
                         c.dynamic = node.dynamic;
                         if (const auto it = interacts.byMapId.find(node.id); it != interacts.byMapId.end()) {
                             c.sid = it->second.sid;
                             c.hasNativePrompt = it->second.canTrigger;
+                            if (c.sid > 0 && ((skipNativeSid != 0 && c.sid == skipNativeSid) ||
+                                              seenSids.contains(c.sid))) {
+                                continue;
+                            }
                         }
                         seenMapIds.insert(node.id);
                         out.push_back(c);
@@ -864,6 +1134,7 @@ private:
                         Candidate c{};
                         c.kind = kind;
                         c.mapId = node.id;
+                        c.hasRealMapId = true;
                         c.position = node.position;
                         c.distanceSq = d2;
                         c.tool = node.tool;
@@ -872,6 +1143,11 @@ private:
                         if (const auto it = interacts.byMapId.find(node.id); it != interacts.byMapId.end()) {
                             c.sid = it->second.sid;
                             c.hasNativePrompt = it->second.canTrigger;
+                            if (it->second.animBusy) continue;
+                            if (c.sid > 0 && ((skipNativeSid != 0 && c.sid == skipNativeSid) ||
+                                              seenSids.contains(c.sid))) {
+                                continue;
+                            }
                         }
                         seenMapIds.insert(node.id);
                         out.push_back(c);
@@ -880,9 +1156,10 @@ private:
             }
         }
 
-        // D. Live loaded BreakableItem units not yet covered by static cache (e.g. during initial scan).
-        if ((settings.includeType2Attack || settings.includeType3Tool) && !cacheReady_) {
-            CollectLiveWorldBreakables(r, map, playerPos, rangeSq, settings, now, seenMapIds, out);
+        // D. Live loaded BreakableItem units (covers nodes before static scan completes or dynamic spawns).
+        if (settings.includeType2Attack || settings.includeType3Tool) {
+            CollectLiveWorldBreakables(r, map, playerPos, rangeSq, settings, now, interacts, skipNativeSid,
+                                       seenMapIds, seenSids, out);
         }
 
         // E. Loose dropped ItemEntity objects (e.g. drops popped out of a broken node).
@@ -896,8 +1173,9 @@ private:
     }
 
     void CollectLiveWorldBreakables(rt::Runtime& r, rt::Object* map, const rt::Vec3& playerPos, double rangeSq,
-                                    const Settings& settings, double now, std::set<std::int32_t>& seenMapIds,
-                                    std::vector<Candidate>& out) {
+                                    const Settings& settings, double now, const InteractScan& interacts,
+                                    std::int32_t skipNativeSid, std::set<std::int32_t>& seenMapIds,
+                                    const std::set<std::int32_t>& seenSids, std::vector<Candidate>& out) {
         const auto breakIt = objectTypes_.find("BreakableItem");
         const auto playIt = objectTypes_.find("PlayableBreakableItem");
         if (breakIt == objectTypes_.end() && playIt == objectTypes_.end()) return;
@@ -911,42 +1189,57 @@ private:
 
         for (auto* unit : r.Items(units, 4096u)) {
             if (!unit) continue;
-            const auto objType = r.Read<std::int32_t>(unit, "ObjectType", kObjectType);
-            const bool isBreak = (breakIt != objectTypes_.end() && objType == breakIt->second);
-            const bool isPlay = (playIt != objectTypes_.end() && objType == playIt->second);
-            if (!isBreak && !(isPlay && settings.includePlayableBreakable)) continue;
+            try {
+                if (IsUnitDisposed(r, unit)) continue;
+                const auto objType = r.Read<std::int32_t>(unit, "ObjectType", kObjectType);
+                const bool isBreak = (breakIt != objectTypes_.end() && objType == breakIt->second);
+                const bool isPlay = (playIt != objectTypes_.end() && objType == playIt->second);
+                if (!isBreak && !(isPlay && settings.includePlayableBreakable)) continue;
 
-            const auto id = r.PropertyValue<std::int32_t>(unit, "WorldMapId");
-            if (id <= 0 || seenMapIds.contains(id)) continue;
-            if (pendingProtocol_.contains(id) || pendingNativeHits_.contains(id)) continue;
-            if (const auto cd = mapCooldown_.find(id); cd != mapCooldown_.end() && cd->second > now) continue;
+                const auto id = r.PropertyValue<std::int32_t>(unit, "WorldMapId");
+                if (id <= 0 || seenMapIds.contains(id)) continue;
+                if (pendingNativeHits_.contains(id)) continue;
+                if (const auto cd = mapCooldown_.find(id); cd != mapCooldown_.end() && cd->second > now) continue;
 
-            rt::Object* posBox{};
-            if (const auto* getPos = r.TryMethod(r.ClassOf(unit), "get_Position", "UnityEngine.Vector3")) {
-                posBox = r.Invoke(getPos, unit);
+                rt::Object* posBox{};
+                if (const auto* getPos = r.TryMethod(r.ClassOf(unit), "get_Position", "UnityEngine.Vector3")) {
+                    posBox = r.Invoke(getPos, unit);
+                }
+                const auto pos = TryReadVector3(r, posBox);
+                if (!pos) continue;
+                const double d2 = DistanceSq(*pos, playerPos);
+                if (d2 > rangeSq) continue;
+                if (!IsObjectActive(r, map, id) || IsObjectComplete(r, map, id)) continue;
+
+                const auto meta = ResolveBreakMetaForObject(r, map, city_, id);
+                if (!meta) continue;
+                const GatherKind kind = (meta->tool == 0) ? GatherKind::Attack : GatherKind::Tool;
+                if (kind == GatherKind::Attack && !settings.includeType2Attack) continue;
+                if (kind == GatherKind::Tool && !settings.includeType3Tool) continue;
+
+                Candidate c{};
+                c.kind = kind;
+                c.mapId = id;
+                c.hasRealMapId = true;
+                c.position = *pos;
+                c.distanceSq = d2;
+                c.tool = meta->tool;
+                c.steps = meta->steps;
+                c.playable = isPlay;
+                if (const auto it = interacts.byMapId.find(id); it != interacts.byMapId.end()) {
+                    c.sid = it->second.sid;
+                    c.hasNativePrompt = it->second.canTrigger;
+                    if (it->second.animBusy) continue;
+                    if (c.sid > 0 && ((skipNativeSid != 0 && c.sid == skipNativeSid) ||
+                                      seenSids.contains(c.sid))) {
+                        continue;
+                    }
+                }
+                seenMapIds.insert(id);
+                out.push_back(c);
+            } catch (...) {
+                continue;
             }
-            if (!posBox) continue;
-            const auto pos = ReadVector3(r, posBox);
-            const double d2 = DistanceSq(pos, playerPos);
-            if (d2 > rangeSq) continue;
-            if (!IsObjectActive(r, map, id) || IsObjectComplete(r, map, id)) continue;
-
-            const auto meta = ResolveBreakMetaForObject(r, map, city_, id);
-            if (!meta) continue;
-            const GatherKind kind = (meta->tool == 0) ? GatherKind::Attack : GatherKind::Tool;
-            if (kind == GatherKind::Attack && !settings.includeType2Attack) continue;
-            if (kind == GatherKind::Tool && !settings.includeType3Tool) continue;
-
-            Candidate c{};
-            c.kind = kind;
-            c.mapId = id;
-            c.position = pos;
-            c.distanceSq = d2;
-            c.tool = meta->tool;
-            c.steps = meta->steps;
-            c.playable = isPlay;
-            seenMapIds.insert(id);
-            out.push_back(c);
         }
     }
 
@@ -963,307 +1256,277 @@ private:
         auto* itemCls = r.TryClass(kItemEntity);
         for (auto* handle : r.Items(list, 1024u)) {
             if (!handle) continue;
-            if (!r.Value<bool>(r.Invoke(r.Method(kEntityHandle, "IsValid", "System.Boolean"), handle))) continue;
-            auto* entity = r.Invoke(r.Method(kEntityHandle, "get_entity", kEntity), handle);
-            if (!entity) continue;
-            auto* data = r.Ref(entity, "data");
-            if (!data || !r.Is(data, baseDataCls)) continue;
+            try {
+                if (!r.Value<bool>(r.Invoke(r.Method(kEntityHandle, "IsValid", "System.Boolean"), handle))) continue;
+                auto* entity = r.Invoke(r.Method(kEntityHandle, "get_entity", kEntity), handle);
+                if (!entity) continue;
+                auto* data = r.Ref(entity, "data");
+                if (!data || !r.Is(data, baseDataCls)) continue;
 
-            const auto entityId = r.Read<std::int32_t>(data, "<entityId>k__BackingField", "System.Int32");
-            const auto configId = r.Read<std::int32_t>(data, "<configId>k__BackingField", "System.Int32");
-            if (entityId <= 0 || configId <= 0) continue;
-            if (const auto cd = looseCooldown_.find(entityId); cd != looseCooldown_.end() && cd->second > now) continue;
-            if (itemCls && r.Is(entity, itemCls) &&
-                r.Read<std::int32_t>(data, "<registeredID>k__BackingField", "System.Int32") > 0) {
+                const auto entityId = r.Read<std::int32_t>(data, "<entityId>k__BackingField", "System.Int32");
+                const auto configId = r.Read<std::int32_t>(data, "<configId>k__BackingField", "System.Int32");
+                if (entityId <= 0 || configId <= 0) continue;
+                if (const auto cd = looseCooldown_.find(entityId); cd != looseCooldown_.end() && cd->second > now) {
+                    continue;
+                }
+                if (itemCls && r.Is(entity, itemCls) &&
+                    r.Read<std::int32_t>(data, "<registeredID>k__BackingField", "System.Int32") > 0) {
+                    continue;
+                }
+                const auto pos =
+                    TryReadVector3(r, r.Invoke(r.Method(kBaseData, "GetPosition", "UnityEngine.Vector3"), data));
+                if (!pos) continue;
+                const double d2 = DistanceSq(*pos, playerPos);
+                if (d2 > rangeSq) continue;
+
+                Candidate c{};
+                c.kind = GatherKind::LooseDrop;
+                c.entityId = entityId;
+                c.configId = configId;
+                c.position = *pos;
+                c.distanceSq = d2;
+                c.hasNativePrompt = false;
+                out.push_back(c);
+            } catch (...) {
                 continue;
             }
-            const auto pos = ReadVector3(
-                r, r.Invoke(r.Method(kBaseData, "GetPosition", "UnityEngine.Vector3"), data));
-            const double d2 = DistanceSq(pos, playerPos);
-            if (d2 > rangeSq) continue;
-
-            Candidate c{};
-            c.kind = GatherKind::LooseDrop;
-            c.entityId = entityId;
-            c.configId = configId;
-            c.position = pos;
-            c.distanceSq = d2;
-            c.hasNativePrompt = false;
-            out.push_back(c);
         }
     }
 
-    void DispatchInterceptedTool(rt::Runtime& r, rt::Object* map, const InterceptedTarget& target,
-                                 const Settings& settings, double now, std::string& outWarning) {
-        if (target.mapId <= 0) return;
-        if (pendingProtocol_.contains(target.mapId) || pendingNativeHits_.contains(target.mapId)) return;
-        if (IsObjectComplete(r, map, target.mapId)) return;
+    bool DispatchInterceptedTool(rt::Runtime& r, rt::Object* map, const InterceptedTarget& target,
+                                 const Settings&, double now, std::string& outWarning) {
+        const auto key = TargetKey(target.mapId, target.sid, target.hasRealMapId);
+        if (key == 0) return false;
+        if (pendingNativeHits_.contains(key)) return false;
+        if (target.hasRealMapId && target.mapId > 0 && IsObjectComplete(r, map, target.mapId)) return false;
 
         Candidate c{};
-        c.kind = (target.tool == 0) ? GatherKind::Attack : GatherKind::Tool;
+        c.kind = GatherKind::Tool;
         c.mapId = target.mapId;
         c.sid = target.sid;
+        c.hasRealMapId = target.hasRealMapId;
         c.position = target.position;
         c.tool = target.tool;
         c.steps = std::max<std::int32_t>(1, target.steps);
 
-        std::array<std::int32_t, 3> tools{};
-        if (target.tool >= 1 && target.tool <= 2) {
-            tools[static_cast<std::size_t>(target.tool)] = target.toolConfig;
+        BestTools tools{};
+        if (target.tool >= 1 && target.tool <= 2 && target.toolConfig > 0) {
+            tools.known = true;
+            tools.ids[static_cast<std::size_t>(target.tool)] = target.toolConfig;
         }
-        static_cast<void>(ExecuteCandidate(r, map, c, tools, settings, now, outWarning));
+        const NativeInteractState unusedState{};
+        return ExecuteCandidate(r, map, c, tools, unusedState, now, outWarning);
     }
 
-    bool ExecuteCandidate(rt::Runtime& r, rt::Object* map, const Candidate& c,
-                          const std::array<std::int32_t, 3>& tools, const Settings& settings, double now,
-                          std::string& outWarning) {
+    bool ExecuteCandidate(rt::Runtime& r, rt::Object* map, const Candidate& c, const BestTools& tools,
+                          const NativeInteractState& nativeState, double now, std::string& outWarning) {
         if (c.kind == GatherKind::LooseDrop) {
             looseCooldown_[c.entityId] = now + 2.0;
-            SendTryInteract(r, map, c.configId, c.entityId, interactNormal_, 0, 0, c.position, GatherKind::LooseDrop,
-                            1, false, now);
+            SendTryInteract(r, map, c.configId, c.entityId, interactNormal_, 0, 0, now);
             return true;
         }
 
         if (c.kind == GatherKind::Direct) {
-            mapCooldown_[c.mapId] = now + 2.5;
-            if (c.sid > 0 && TryNativeInteractClick(r, c.sid)) return true;
-            if (c.mapId > 0) {
-                SendTryInteract(r, map, c.mapId, 0, interactNormal_, 0, 0, c.position, GatherKind::Direct, 1, false,
-                                now);
+            const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
+            if (c.sid > 0 && TryNativeInteractClick(r, c.sid, nativeState)) {
+                if (key != 0) mapCooldown_[key] = now + 2.5;
+                return true;
+            }
+            if (c.hasRealMapId && c.mapId > 0) {
+                mapCooldown_[c.mapId] = now + 2.5;
+                SendTryInteract(r, map, c.mapId, 0, interactNormal_, 0, 0, now);
                 return true;
             }
             return false;
         }
 
-        // Type 2 (Attack) and Type 3 (Tool)
-        std::int32_t toolConfig = 0;
-        if (c.tool > 0) {
-            if (c.tool >= 1 && c.tool <= 2) toolConfig = tools[static_cast<std::size_t>(c.tool)];
-            if (toolConfig <= 0) {
-                outWarning = "Missing required gathering tool for type " + std::to_string(c.tool);
-                mapCooldown_[c.mapId] = now + 3.0;
+        // Type 2 (Attack) and Type 3 (Tool): always use native BreakableItem.OnDamageToDestroy per hit
+        // so the server processes every damage step and awards full gathering yields without swing lock.
+        if (tools.known) {
+            if (c.tool == 1 || c.tool == 2) {
+                if (tools.ids[static_cast<std::size_t>(c.tool)] <= 0) {
+                    outWarning = "Missing required gathering tool for type " + std::to_string(c.tool);
+                    const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
+                    if (key != 0) mapCooldown_[key] = now + 3.0;
+                    return false;
+                }
+            } else if (c.kind == GatherKind::Tool && c.tool < 0 && tools.ids[1] <= 0 && tools.ids[2] <= 0) {
+                outWarning = "Missing required gathering tool";
+                const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
+                if (key != 0) mapCooldown_[key] = now + 3.0;
                 return false;
             }
         }
 
-        if (settings.instantToolMode) {
-            return ExecuteInstantBreakable(r, map, c, toolConfig, now, outWarning);
-        }
-        return ExecuteNativeHitBreakable(r, map, c, toolConfig, now);
+        return ExecuteNativeHitBreakable(r, map, c, now);
     }
 
-    bool TryNativeInteractClick(rt::Runtime& r, std::int32_t sid) {
-        auto* manager = r.Invoke(r.Method(kWorld, "get_InteractMgr", kInteractMgr, {}, true));
-        if (!manager) return false;
-        auto* dict = r.Ref(
-            manager, "m_AllWorldInteracts",
-            "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>");
-        if (!dict) return false;
-        auto* obj = LookupInteractBySid(r, dict, sid);
-        if (!obj || !r.PropertyValue<bool>(obj, "IsEnabled")) return false;
-        auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
-        if (!action || r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32") != -1) return false;
-        auto* host = r.Invoke(r.Method(kInteractObj, "get_Host", kInteractHost), obj);
-        if (!host || !r.Value<bool>(r.Invoke(r.Method(kInteractHost, "IsHostValid", "System.Boolean"), host))) {
-            return false;
-        }
-        auto* data = r.Invoke(r.Method(kInteractObj, "get_Data", kInteractData), obj);
-        if (!data) return false;
-        bool inRange = true;
-        if (!r.Value<bool>(r.Invoke(r.Method(r.ClassOf(action), "CanTrigger", "System.Boolean",
-                                             {"System.Boolean", kInteractData}),
-                                    action, {&inRange, data}))) {
-            return false;
-        }
-        auto reason = btnClickReason_;
-        r.Invoke(r.Method(kInteractObj, "TriggerInteractEvt", "System.Void", {kInteractReason}), obj, {&reason});
-        return true;
-    }
-
-    bool ExecuteInstantBreakable(rt::Runtime& r, rt::Object* map, const Candidate& c, std::int32_t toolConfig,
-                                 double now, std::string& outWarning) {
-        const auto state = ReadServerState(r, map, c.mapId);
-        if (state.complete) {
-            mapCooldown_[c.mapId] = now + 15.0;
-            return false;
-        }
-
-        const std::int32_t wireKind = (c.tool == 0) ? interactAttacked_ : interactCollectTool_;
-        const bool alreadyBroken =
-            state.present && state.step >= static_cast<std::uint32_t>(c.steps) && state.hp == 0u;
-
-        // Standard single-hit Type 2 BreakableItem can finish immediately via TryInteractObject(InteractAttacked).
-        // If server requires a preceding state-zero packet (e.g. PlayableBreakableItem or multi-step),
-        // the reply callback or explicit branch sends CSWorldMapObjInteract automatically.
-        if (alreadyBroken || (c.tool == 0 && !c.playable && c.steps <= 1)) {
-            mapCooldown_[c.mapId] = now + 4.0;
-            SendTryInteract(r, map, c.mapId, 0, wireKind, c.tool, toolConfig, c.position, c.kind, c.steps,
-                            c.tool == 0, now);
-            return true;
-        }
-
-        // Send CSWorldMapObjInteract with step = allStep, curHp = 0, then complete on reply / state flip.
+    bool TryNativeInteractClick(rt::Runtime& r, std::int32_t sid, const NativeInteractState& nativeState) noexcept {
         try {
-            ProtocolJob job{};
-            job.mapId = c.mapId;
-            job.position = c.position;
-            job.tool = c.tool;
-            job.toolConfig = toolConfig;
-            job.steps = std::max<std::int32_t>(1, c.steps);
-            job.startedAt = now;
-            job.lastStateSentAt = now;
-            job.readyAt = now + 0.30;
-            job.stateReply.Create(r);
-
-            SendBreakableStatePacket(r, job.mapId, job.position, wireKind, job.tool, job.toolConfig, job.steps,
-                                     job.stateReply.Callback(r));
-            mapCooldown_[c.mapId] = now + 6.0;
-            pendingProtocol_.emplace(c.mapId, std::move(job));
+            auto* manager = r.Invoke(r.Method(kWorld, "get_InteractMgr", kInteractMgr, {}, true));
+            if (!manager) return false;
+            auto* dict = r.Ref(
+                manager, "m_AllWorldInteracts",
+                "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>");
+            if (!dict) return false;
+            auto* obj = LookupInteractBySid(r, dict, sid);
+            if (!obj || !r.PropertyValue<bool>(obj, "IsEnabled")) return false;
+            auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
+            if (!action || r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32") != -1) return false;
+            auto* host = r.Invoke(r.Method(kInteractObj, "get_Host", kInteractHost), obj);
+            if (!host || !r.Value<bool>(r.Invoke(r.Method(kInteractHost, "IsHostValid", "System.Boolean"), host))) {
+                return false;
+            }
+            auto* data = r.Invoke(r.Method(kInteractObj, "get_Data", kInteractData), obj);
+            if (!data) return false;
+            bool inRange = true;
+            if (!r.Value<bool>(r.Invoke(r.Method(r.ClassOf(action), "CanTrigger", "System.Boolean",
+                                                 {"System.Boolean", kInteractData}),
+                                        action, {&inRange, data}))) {
+                return false;
+            }
+            if (nativeState.valid) {
+                if (const auto* battleOk =
+                        r.TryMethod(kInteractObj, "IsBattleStatusValid", "System.Boolean", {"System.Boolean"})) {
+                    auto battleArg = nativeState.battle;
+                    if (!r.Value<bool>(r.Invoke(battleOk, obj, {&battleArg}))) return false;
+                }
+                if (const auto* invokable =
+                        r.TryMethod(kInteractObj, "IsActionInvokerInvokable", "System.Boolean", {kPlayerStatus})) {
+                    auto statusArg = nativeState.playerStatus;
+                    if (!r.Value<bool>(r.Invoke(invokable, obj, {&statusArg}))) return false;
+                }
+            }
+            auto reason = btnClickReason_;
+            r.Invoke(r.Method(kInteractObj, "TriggerInteractEvt", "System.Void", {kInteractReason}), obj, {&reason});
             return true;
-        } catch (const std::exception& e) {
-            outWarning = std::string("Instant protocol unavailable, falling back to native auto-hit: ") + e.what();
-            return ExecuteNativeHitBreakable(r, map, c, toolConfig, now);
+        } catch (...) {
+            return false;
         }
     }
 
-    bool ExecuteNativeHitBreakable(rt::Runtime& r, rt::Object* map, const Candidate& c, std::int32_t toolConfig,
-                                   double now) {
-        NativeHitJob job{};
-        job.mapId = c.mapId;
-        job.sid = c.sid;
-        job.position = c.position;
-        job.tool = c.tool;
-        job.toolConfig = toolConfig;
-        job.maxHits = std::clamp(c.steps + 3, 2, 12);
-        job.deadline = now + 6.0;
+    bool ExecuteNativeHitBreakable(rt::Runtime& r, rt::Object* map, const Candidate& c, double now) {
+        const auto key = TargetKey(c.mapId, c.sid, c.hasRealMapId);
+        if (key == 0) return false;
 
-        if (DeliverNativeHit(r, job)) {
+        NativeHitJob job{};
+        job.key = key;
+        job.mapId = c.hasRealMapId ? c.mapId : 0;
+        job.sid = c.sid;
+        job.hasRealMapId = c.hasRealMapId;
+        job.position = c.position;
+        job.maxHits = std::clamp(c.steps + 8, 8, 24);
+        job.deadline = now + 10.0;
+
+        const auto res = DeliverNativeHit(r, job);
+        if (res == HitResult::Delivered) {
             job.hitsIssued = 1;
             job.nextHitAt = now + 0.30;
-            mapCooldown_[c.mapId] = now + 4.0;
-            pendingNativeHits_[c.mapId] = job;
+            mapCooldown_[key] = now + 4.0;
+            pendingNativeHits_[key] = job;
             return true;
+        }
+        if (res == HitResult::Busy) {
+            mapCooldown_[key] = now + 0.30;
+            return false;
         }
 
-        // If BreakableItem unit isn't loaded or doesn't expose OnDamageToDestroy, fall back for Type 2.
-        if (c.tool == 0) {
+        // If BreakableItem unit isn't loaded or doesn't expose OnDamageToDestroy, fall back for Type 2 only.
+        if (c.kind == GatherKind::Attack && c.tool == 0 && c.hasRealMapId && c.mapId > 0) {
             mapCooldown_[c.mapId] = now + 4.0;
-            SendTryInteract(r, map, c.mapId, 0, interactAttacked_, 0, 0, c.position, c.kind, c.steps, true, now);
+            SendTryInteract(r, map, c.mapId, 0, interactAttacked_, 0, 0, now);
             return true;
         }
+        mapCooldown_[key] = now + 0.50;
         return false;
     }
 
-    bool DeliverNativeHit(rt::Runtime& r, const NativeHitJob& job) {
-        // Path 1: Resolve BreakableItem unit directly from WorldMapMgr.GetWorldMapUnit(mapId).
-        if (auto* mgr = r.Invoke(r.Method(kWorld, "get_WorldMapMgr", kWorldMapMgr, {}, true))) {
-            if (const auto* getUnit = r.TryMethod(r.ClassOf(mgr), "GetWorldMapUnit", kWorldUnit, {"System.Int32"})) {
-                auto idArg = job.mapId;
-                if (auto* unit = r.Invoke(getUnit, mgr, {&idArg})) {
-                    if (const auto* destroy =
-                            r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"})) {
-                        auto aim = job.position;
-                        r.Invoke(destroy, unit, {&aim});
-                        return true;
+    HitResult DeliverNativeHit(rt::Runtime& r, const NativeHitJob& job) noexcept {
+        // Path 1 (Preferred): Resolve BreakableItem via HitCollectionAction.GetBreakableItem / GetBreakableItemByGuid.
+        // Matches Cabbird's AutoLoot, RouteCapture, and Collectibles native mining path.
+        try {
+            if (auto* interactMgr = r.Invoke(r.Method(kWorld, "get_InteractMgr", kInteractMgr, {}, true))) {
+                auto* dict = r.Ref(
+                    interactMgr, "m_AllWorldInteracts",
+                    "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>");
+                if (dict) {
+                    rt::Object* obj = (job.sid > 0) ? LookupInteractBySid(r, dict, job.sid) : nullptr;
+                    std::int32_t objSid = job.sid;
+                    if (!obj && job.hasRealMapId && job.mapId > 0) {
+                        for (auto* candidate : r.Items(dict, 4096u)) {
+                            if (!candidate) continue;
+                            try {
+                                if (!r.PropertyValue<bool>(candidate, "IsEnabled")) continue;
+                                const auto sid = r.Value<std::int32_t>(
+                                    r.Invoke(r.Method(kInteractObj, "GetSID", "System.Int32"), candidate));
+                                const auto resolved = ResolveInteractMapId(r, candidate, sid);
+                                if (resolved.realMapId && resolved.id == job.mapId) {
+                                    obj = candidate;
+                                    objSid = sid;
+                                    break;
+                                }
+                            } catch (...) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (obj) {
+                        auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
+                        if (action && r.TypeName(action).ends_with(".HitCollectionAction")) {
+                            if (r.Read<std::int32_t>(action, "m_InteractAnimProcessID", "System.Int32") != -1) {
+                                return HitResult::Busy;
+                            }
+                            std::array<std::int32_t, 2> ids{job.mapId, objSid};
+                            for (std::size_t idx = 0u; idx < ids.size(); ++idx) {
+                                const auto candidateId = ids[idx];
+                                if (candidateId <= 0 || (idx == 1u && candidateId == ids[0])) continue;
+                                for (const char* getter : {"GetBreakableItem", "GetBreakableItemByGuid"}) {
+                                    const auto* getUnit =
+                                        r.TryMethod(r.ClassOf(action), getter, kBreakableUnit, {"System.Int32"});
+                                    if (!getUnit) continue;
+                                    auto arg = candidateId;
+                                    auto* unit = r.Invoke(getUnit, action, {&arg});
+                                    if (!unit || IsUnitDisposed(r, unit)) continue;
+                                    const auto* destroy = r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy",
+                                                                      "System.Void", {"UnityEngine.Vector3"});
+                                    if (!destroy) continue;
+                                    auto aim = job.position;
+                                    r.Invoke(destroy, unit, {&aim});
+                                    return HitResult::Delivered;
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
+        } catch (...) {}
 
-        // Path 2: Resolve BreakableItem via HitCollectionAction.GetBreakableItem / GetBreakableItemByGuid.
-        auto* interactMgr = r.Invoke(r.Method(kWorld, "get_InteractMgr", kInteractMgr, {}, true));
-        if (!interactMgr) return false;
-        auto* dict = r.Ref(
-            interactMgr, "m_AllWorldInteracts",
-            "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>");
-        if (!dict) return false;
-
-        rt::Object* obj = (job.sid > 0) ? LookupInteractBySid(r, dict, job.sid) : nullptr;
-        if (!obj) {
-            for (auto* candidate : r.Items(dict, 4096u)) {
-                if (!candidate) continue;
-                const auto sid =
-                    r.Value<std::int32_t>(r.Invoke(r.Method(kInteractObj, "GetSID", "System.Int32"), candidate));
-                if (ResolveInteractMapId(r, candidate, sid) == job.mapId) {
-                    obj = candidate;
-                    break;
+        // Path 2 (Fallback): Resolve BreakableItem unit directly from WorldMapMgr.GetWorldMapUnit(mapId).
+        if (job.hasRealMapId && job.mapId > 0) {
+            try {
+                if (auto* mgr = r.Invoke(r.Method(kWorld, "get_WorldMapMgr", kWorldMapMgr, {}, true))) {
+                    if (const auto* getUnit =
+                            r.TryMethod(r.ClassOf(mgr), "GetWorldMapUnit", kWorldUnit, {"System.Int32"})) {
+                        auto idArg = job.mapId;
+                        if (auto* unit = r.Invoke(getUnit, mgr, {&idArg}); unit && !IsUnitDisposed(r, unit)) {
+                            if (const auto* destroy = r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void",
+                                                                  {"UnityEngine.Vector3"})) {
+                                auto aim = job.position;
+                                r.Invoke(destroy, unit, {&aim});
+                                return HitResult::Delivered;
+                            }
+                        }
+                    }
                 }
-            }
+            } catch (...) {}
         }
-        if (!obj) return false;
-        auto* action = r.Invoke(r.Method(kInteractObj, "GetAction", kInteractAction), obj);
-        if (!action || !r.TypeName(action).ends_with(".HitCollectionAction")) return false;
 
-        for (const auto candidateId : {job.mapId, job.sid}) {
-            if (candidateId <= 0) continue;
-            for (const char* getter : {"GetBreakableItem", "GetBreakableItemByGuid"}) {
-                const auto* getUnit =
-                    r.TryMethod(r.ClassOf(action), getter, kBreakableUnit, {"System.Int32"});
-                if (!getUnit) continue;
-                auto arg = candidateId;
-                auto* unit = r.Invoke(getUnit, action, {&arg});
-                if (!unit) continue;
-                const auto* destroy =
-                    r.TryMethod(r.ClassOf(unit), "OnDamageToDestroy", "System.Void", {"UnityEngine.Vector3"});
-                if (!destroy) continue;
-                auto aim = job.position;
-                r.Invoke(destroy, unit, {&aim});
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void SendBreakableStatePacket(rt::Runtime& r, std::int32_t mapId, const rt::Vec3& position,
-                                  std::int32_t wireKind, std::int32_t tool, std::int32_t toolConfig,
-                                  std::int32_t steps, rt::Object* callback) {
-        rt::Require(protoWorldObjInteract_ > 0, "CSProtoWorldObjInteract enum unavailable");
-
-        auto* request = r.New("Protocal.Cs.CSWorldMapObjInteract");
-        auto* entry = r.New("Protocal.Cs.CSWorldMapObjInteract.WorldMapObjInteract");
-        auto* object = r.New("Protocal.Cs.WorldObj");
-        auto* state = r.New("Protocal.Cs.WorldObj.StateData");
-
-        r.SetMember(object, "objId", r.Box<std::uint32_t>(static_cast<std::uint32_t>(mapId)));
-        r.SetMember(state, "step", r.Box<std::uint32_t>(static_cast<std::uint32_t>(steps)));
-        r.SetMember(state, "complete", r.Box<bool>(false));
-        r.SetMember(state, "curHp", r.Box<std::uint32_t>(0u));
-        r.SetMember(object, "state_data", state);
-        r.SetMember(entry, "obj", object);
-
-        auto pt = position;
-        auto* serverPos = r.Invoke(
-            r.Method("ProtoHelper", "ToServerPos", "Protocal.Cs.Position", {"UnityEngine.Vector3"}, true), nullptr,
-            {&pt});
-        rt::Require(serverPos != nullptr, "ProtoHelper.ToServerPos returned null");
-        r.SetMember(entry, "pos", serverPos);
-        r.SetMember(entry, "interactType", r.Box<std::uint32_t>(static_cast<std::uint32_t>(wireKind)));
-        r.SetMember(entry, "toolType", r.Box<std::int32_t>(tool));
-        r.SetMember(entry, "toolCfgId", r.Box<std::uint32_t>(static_cast<std::uint32_t>(toolConfig)));
-
-        auto* objs = r.GetMember(request, "objs");
-        rt::Require(objs != nullptr, "CSWorldMapObjInteract.objs list unavailable");
-        r.Invoke(
-            r.Method(r.ClassOf(objs), "Add", "System.Void",
-                     {"Protocal.Cs.CSWorldMapObjInteract.WorldMapObjInteract"}),
-            objs, {entry});
-
-        auto code = protoWorldObjInteract_;
-        auto channel = netChannelMain_;
-        bool mask = false;
-        r.Invoke(
-            r.Method("Azur.Gameplay.Core.Net.NetManager", "SendMessage", "System.Void",
-                     {"Protocal.ProtoID.CSProtoIDType", "ProtoBuf.IExtensible",
-                      "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean",
-                      "Lens.Framework.Managers.NetChannel"},
-                     true),
-            nullptr, {&code, request, callback, &mask, &channel});
+        return HitResult::NotFound;
     }
 
     void SendTryInteract(rt::Runtime& r, rt::Object* map, std::int32_t idOrConfig, std::int32_t entityId,
-                         std::int32_t wireKind, std::int32_t tool, std::int32_t toolConfig,
-                         const rt::Vec3& position, GatherKind kind, std::int32_t steps, bool allowFallbackState,
-                         double now) {
+                         std::int32_t wireKind, std::int32_t tool, std::int32_t toolConfig, double now) {
         const auto* method = r.Method(
             kMap, "TryInteractObject", "System.Void",
             {"System.Int32", "System.Int32", "System.Boolean", kWireInteractType, "System.Boolean",
@@ -1272,12 +1535,6 @@ private:
 
         auto task = std::make_unique<ReplyTask>();
         task->mapId = (entityId == 0) ? idOrConfig : 0;
-        task->position = position;
-        task->kind = kind;
-        task->tool = tool;
-        task->toolConfig = toolConfig;
-        task->steps = steps;
-        task->allowFallbackState = allowFallbackState;
         task->sentAt = now;
         task->inbox.Create(r);
         auto* cb = task->inbox.Callback(r);
@@ -1298,8 +1555,6 @@ private:
     }
 
     void PollReplies(rt::Runtime& r, double now) {
-        auto* service = r.Invoke(r.Method(kWorld, "get_service", kScene, {}, true));
-        auto* map = service ? r.Ref(service, "map", kMap) : nullptr;
         for (auto it = activeReplies_.begin(); it != activeReplies_.end();) {
             auto& task = **it;
             const auto reply = task.inbox.Poll(r);
@@ -1307,26 +1562,6 @@ private:
                 const bool accepted = (reply->code == 0);
                 if (task.mapId > 0) {
                     mapCooldown_[task.mapId] = now + (accepted ? 15.0 : 4.0);
-                    // If a direct Type 2 InteractAttacked was rejected by server state check,
-                    // follow up once with an explicit CSWorldMapObjInteract state-zero packet.
-                    if (!accepted && task.allowFallbackState && map && !pendingProtocol_.contains(task.mapId) &&
-                        !IsObjectComplete(r, map, task.mapId)) {
-                        try {
-                            ProtocolJob job{};
-                            job.mapId = task.mapId;
-                            job.position = task.position;
-                            job.tool = task.tool;
-                            job.toolConfig = task.toolConfig;
-                            job.steps = std::max<std::int32_t>(1, task.steps);
-                            job.startedAt = now;
-                            job.lastStateSentAt = now;
-                            job.readyAt = now + 0.30;
-                            job.stateReply.Create(r);
-                            SendBreakableStatePacket(r, job.mapId, job.position, interactAttacked_, 0, 0, job.steps,
-                                                     job.stateReply.Callback(r));
-                            pendingProtocol_.emplace(task.mapId, std::move(job));
-                        } catch (...) {}
-                    }
                 }
                 task.inbox.Reset(r);
                 it = activeReplies_.erase(it);
@@ -1339,88 +1574,44 @@ private:
         }
     }
 
-    void StepPendingProtocol(rt::Runtime& r, rt::Object* map, double now) {
-        for (auto it = pendingProtocol_.begin(); it != pendingProtocol_.end();) {
-            auto& job = it->second;
-            const auto state = ReadServerState(r, map, job.mapId);
-            if (state.complete) {
-                mapCooldown_[job.mapId] = now + 15.0;
-                job.stateReply.Reset(r);
-                it = pendingProtocol_.erase(it);
-                continue;
-            }
-
-            bool replyAccepted = false;
-            if (const auto reply = job.stateReply.Poll(r)) {
-                replyAccepted = (reply->code == 0);
-                job.stateReply.Reset(r);
-                if (!replyAccepted) {
-                    // Server rejected state sync; give up cleanly rather than looping.
-                    mapCooldown_[job.mapId] = now + 5.0;
-                    it = pendingProtocol_.erase(it);
-                    continue;
-                }
-            }
-
-            const bool stateReady =
-                state.present && state.step >= static_cast<std::uint32_t>(job.steps) && state.hp == 0u;
-            if (replyAccepted || (now >= job.readyAt && stateReady)) {
-                const auto wireKind = (job.tool == 0) ? interactAttacked_ : interactCollectTool_;
-                const auto kind = (job.tool == 0) ? GatherKind::Attack : GatherKind::Tool;
-                mapCooldown_[job.mapId] = now + 6.0;
-                SendTryInteract(r, map, job.mapId, 0, wireKind, job.tool, job.toolConfig, job.position, kind,
-                                job.steps, false, now);
-                job.stateReply.Reset(r);
-                it = pendingProtocol_.erase(it);
-                continue;
-            }
-
-            if (now - job.startedAt > 6.0) {
-                mapCooldown_[job.mapId] = now + 4.0;
-                job.stateReply.Reset(r);
-                it = pendingProtocol_.erase(it);
-                continue;
-            }
-
-            if (now - job.lastStateSentAt >= 1.2 && job.stateRetries < 1) {
-                try {
-                    const auto wireKind = (job.tool == 0) ? interactAttacked_ : interactCollectTool_;
-                    job.stateReply.Reset(r);
-                    job.stateReply.Create(r);
-                    SendBreakableStatePacket(r, job.mapId, job.position, wireKind, job.tool, job.toolConfig,
-                                             job.steps, job.stateReply.Callback(r));
-                    job.lastStateSentAt = now;
-                    job.readyAt = now + 0.35;
-                    ++job.stateRetries;
-                } catch (...) {
-                    job.stateReply.Reset(r);
-                    it = pendingProtocol_.erase(it);
-                    continue;
-                }
-            }
-            ++it;
-        }
-    }
-
     void StepPendingNativeHits(rt::Runtime& r, rt::Object* map, double now) {
         for (auto it = pendingNativeHits_.begin(); it != pendingNativeHits_.end();) {
             auto& job = it->second;
-            if (IsObjectComplete(r, map, job.mapId)) {
-                mapCooldown_[job.mapId] = now + 15.0;
+            try {
+                if (job.hasRealMapId && job.mapId > 0 &&
+                    (IsObjectComplete(r, map, job.mapId) || !IsObjectActive(r, map, job.mapId))) {
+                    mapCooldown_[job.key] = now + 15.0;
+                    it = pendingNativeHits_.erase(it);
+                    continue;
+                }
+                if (now >= job.deadline || job.hitsIssued >= job.maxHits) {
+                    mapCooldown_[job.key] = now + 3.0;
+                    it = pendingNativeHits_.erase(it);
+                    continue;
+                }
+                if (now >= job.nextHitAt) {
+                    const auto res = DeliverNativeHit(r, job);
+                    if (res == HitResult::Delivered) {
+                        ++job.hitsIssued;
+                        job.consecutiveMisses = 0;
+                        job.nextHitAt = now + 0.30;
+                    } else if (res == HitResult::Busy) {
+                        job.nextHitAt = now + 0.15;
+                    } else {
+                        ++job.consecutiveMisses;
+                        if (job.consecutiveMisses >= 4) {
+                            mapCooldown_[job.key] = now + 3.0;
+                            it = pendingNativeHits_.erase(it);
+                            continue;
+                        }
+                        job.nextHitAt = now + 0.25;
+                    }
+                }
+                ++it;
+            } catch (...) {
+                mapCooldown_[job.key] = now + 3.0;
                 it = pendingNativeHits_.erase(it);
-                continue;
             }
-            if (now >= job.deadline || job.hitsIssued >= job.maxHits) {
-                mapCooldown_[job.mapId] = now + 3.0;
-                it = pendingNativeHits_.erase(it);
-                continue;
-            }
-            if (now >= job.nextHitAt) {
-                static_cast<void>(DeliverNativeHit(r, job));
-                ++job.hitsIssued;
-                job.nextHitAt = now + 0.30;
-            }
-            ++it;
         }
     }
 
@@ -1436,11 +1627,6 @@ private:
             if (req) req->inbox.Reset(r);
         }
         activeReplies_.clear();
-        for (auto& [id, job] : pendingProtocol_) {
-            (void)id;
-            job.stateReply.Reset(r);
-        }
-        pendingProtocol_.clear();
         pendingNativeHits_.clear();
         mapCooldown_.clear();
         looseCooldown_.clear();
@@ -1453,17 +1639,19 @@ private:
         cacheReady_ = false;
         cacheBuiltAt_ = 0.0;
         nextPrune_ = 0.0;
+        lastBurstAt_ = -1.0;
+        lastBurstDispatched_ = 0u;
+        lastBurstSwept_ = false;
     }
 
     rt::Cache cache_;
     bool enumsBound_{};
     std::int32_t city_{};
     std::int32_t interactNormal_{};
-    std::int32_t interactCollectTool_{};
     std::int32_t interactAttacked_{};
     std::int32_t btnClickReason_{};
-    std::int32_t protoWorldObjInteract_{};
-    std::int32_t netChannelMain_{};
+    std::optional<std::int32_t> interactVoice_;
+    std::optional<std::int32_t> interactBook_;
 
     std::map<std::string, std::int32_t, std::less<>> objectTypes_;
     std::unordered_map<std::int32_t, std::optional<BreakMeta>> spawnerMeta_;
@@ -1477,11 +1665,13 @@ private:
     double cacheBuiltAt_{};
     double lastTime_{};
     double nextPrune_{};
+    double lastBurstAt_{-1.0};
+    std::size_t lastBurstDispatched_{};
+    bool lastBurstSwept_{};
 
     std::unordered_map<std::int32_t, double> mapCooldown_;
     std::unordered_map<std::int32_t, double> looseCooldown_;
     std::vector<std::unique_ptr<ReplyTask>> activeReplies_;
-    std::unordered_map<std::int32_t, ProtocolJob> pendingProtocol_;
     std::unordered_map<std::int32_t, NativeHitJob> pendingNativeHits_;
 };
 

@@ -9,6 +9,7 @@
     "settings.key_listening": "请按下按键 (Esc 取消)",
     "settings.key_reset": "恢复 F",
     "settings.key_unbound": "未绑定",
+    "settings.key_conflict": "采集触发键与其他热键冲突，请重新绑定",
     "settings.range": "采集触发距离 (米)",
     "settings.gather_all": "按一下采集范围内全部目标",
     "settings.max_per_press": "单次最多采集数量",
@@ -17,8 +18,7 @@
     "settings.type1_loose": "顺带拾取附近散落掉落物",
     "settings.type3_tool": "工具采集物 (镐子采矿 / 斧子伐木)",
     "settings.section_behavior": "执行方式与防误触",
-    "settings.instant_mode": "即时协议完成 (免三下挥动动画)",
-    "settings.intercept_prompt": "拦截原版镐斧按键提示 (避免进入敲击硬直)",
+    "settings.intercept_prompt": "拦截原版镐斧按键提示 (跳过敲击硬直并保留完整掉落)",
     "settings.yield_other": "存在 NPC / 宝箱 / 传送等非采集提示时自动避让",
     "key.mouse": "鼠标键 {0}",
     "key.code": "按键 {0}"

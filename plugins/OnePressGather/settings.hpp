@@ -16,12 +16,12 @@
 namespace one_press_gather {
 
 inline constexpr float kMinGatherRange = 1.0f;
-inline constexpr float kMaxGatherRange = 25.0f;
+inline constexpr float kMaxGatherRange = 40.0f;
 inline constexpr std::uint32_t kDefaultGatherKey = 0x46u; // VK 'F'
 inline constexpr std::uint32_t kMinMaxPerPress = 1u;
 inline constexpr std::uint32_t kMaxMaxPerPress = 12u;
 inline constexpr char kConfigSchemaId[] = "one-press-gather-settings";
-inline constexpr std::uint32_t kConfigSchemaVersion = 2u;
+inline constexpr std::uint32_t kConfigSchemaVersion = 3u;
 
 struct Settings {
     int enabled{1};
@@ -37,7 +37,6 @@ struct Settings {
     int includePlayableBreakable{0};
     int includeType3Tool{1};
 
-    int instantToolMode{1};
     int interceptNativePrompt{1};
     int yieldToOtherPrompts{1};
 
@@ -73,7 +72,6 @@ inline void Sanitize(Settings& s) noexcept {
     s.includePlayableBreakable = 0;
     s.includeType3Tool = s.includeType3Tool ? 1 : 0;
 
-    s.instantToolMode = s.instantToolMode ? 1 : 0;
     s.interceptNativePrompt = s.interceptNativePrompt ? 1 : 0;
     s.yieldToOtherPrompts = s.yieldToOtherPrompts ? 1 : 0;
 }
@@ -85,13 +83,12 @@ inline std::string_view ConfigSchemaJson() noexcept {
   "properties": {
     "enabled": { "type": "integer", "minimum": 0, "maximum": 1 },
     "gatherKey": { "type": "integer", "minimum": 0, "maximum": 254 },
-    "gatherRange": { "type": "number", "minimum": 1, "maximum": 25 },
+    "gatherRange": { "type": "number", "minimum": 1, "maximum": 40 },
     "gatherAllInRange": { "type": "integer", "minimum": 0, "maximum": 1 },
     "maxPerPress": { "type": "integer", "minimum": 1, "maximum": 12 },
     "includeType1Direct": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeLooseDrops": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeType3Tool": { "type": "integer", "minimum": 0, "maximum": 1 },
-    "instantToolMode": { "type": "integer", "minimum": 0, "maximum": 1 },
     "interceptNativePrompt": { "type": "integer", "minimum": 0, "maximum": 1 },
     "yieldToOtherPrompts": { "type": "integer", "minimum": 0, "maximum": 1 }
   },
@@ -104,7 +101,6 @@ inline std::string_view ConfigSchemaJson() noexcept {
     "includeType1Direct",
     "includeLooseDrops",
     "includeType3Tool",
-    "instantToolMode",
     "interceptNativePrompt",
     "yieldToOtherPrompts"
   ]
@@ -126,7 +122,6 @@ inline std::string SerializeSettings(const Settings& raw) {
         << "\"includeType1Direct\":" << s.includeType1Direct << ","
         << "\"includeLooseDrops\":" << s.includeLooseDrops << ","
         << "\"includeType3Tool\":" << s.includeType3Tool << ","
-        << "\"instantToolMode\":" << s.instantToolMode << ","
         << "\"interceptNativePrompt\":" << s.interceptNativePrompt << ","
         << "\"yieldToOtherPrompts\":" << s.yieldToOtherPrompts
         << "}";
@@ -210,7 +205,6 @@ inline bool ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc
     read_toggle("includeType1Direct", loaded.includeType1Direct);
     read_toggle("includeLooseDrops", loaded.includeLooseDrops);
     read_toggle("includeType3Tool", loaded.includeType3Tool);
-    read_toggle("instantToolMode", loaded.instantToolMode);
     read_toggle("interceptNativePrompt", loaded.interceptNativePrompt);
     read_toggle("yieldToOtherPrompts", loaded.yieldToOtherPrompts);
 

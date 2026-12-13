@@ -83,6 +83,8 @@ struct Context {
 
     CabbirdGenerationHandleV1 window{};
     CabbirdGenerationHandleV1 stopCleanup{};
+    CabbirdGenerationHandleV1 hotkeyPrimary{};
+    CabbirdGenerationHandleV1 hotkeyShift{};
     MethodHookSlot triggerHook{};
 
     GatherEngine engine;
@@ -91,8 +93,18 @@ struct Context {
     std::atomic<bool> capturingKey{};
     std::atomic<DWORD> gameThreadId{};
 
+    std::atomic<std::uint32_t> pendingHotkeyPresses{};
+    std::atomic<std::uint64_t> lastHotkeySequence{};
+    std::atomic<std::uint64_t> suppressKeySequence{};
+    std::atomic<bool> hotkeyConflict{};
+    std::atomic<bool> hotkeyUnavailable{};
+    std::atomic<bool> hotkeysDirty{true};
+    std::uint32_t registeredHotkeyKey{};
+    bool hotkeysSynced{};
+
     std::mutex interceptMutex;
     std::vector<InterceptedTarget> interceptedQueue;
+    std::atomic<bool> nativeGatherPending{};
     std::atomic<std::int32_t> lastNativeGatherSid{};
     std::atomic<ULONGLONG> lastNativeGatherTick{};
     std::atomic<ULONGLONG> lastNativeOtherTick{};
@@ -143,6 +155,105 @@ std::string FormatKeyName(const cabbird::sdk::Localizer& text, std::uint32_t vk)
     return text.Format("key.code", "Key {0}", args);
 }
 
+void CABBIRD_CALL OnGatherHotkeyPressed(void* raw, CabbirdGenerationHandleV1,
+                                        const CabbirdInputSnapshotV1* sample) noexcept {
+    auto* c = static_cast<Context*>(raw);
+    if (!c || !sample) return;
+    if (!c->running.load(std::memory_order_acquire) || c->capturingKey.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto seq = sample->sequence;
+    if (seq != 0u && seq == c->suppressKeySequence.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto prev = c->lastHotkeySequence.load(std::memory_order_acquire);
+    while (seq == 0u || seq > prev) {
+        if (seq == 0u || c->lastHotkeySequence.compare_exchange_weak(prev, seq, std::memory_order_acq_rel)) {
+            c->pendingHotkeyPresses.fetch_add(1u, std::memory_order_acq_rel);
+            return;
+        }
+    }
+}
+
+bool ReleaseHotkeyHandle(const CabbirdInputServiceV1* input, CabbirdGenerationHandleV1& handle,
+                         CabbirdStatusV1* outError = nullptr) noexcept {
+    if (handle.id == 0u) return true;
+    if (!input || !input->release_hotkey) {
+        handle = {};
+        return true;
+    }
+    const auto status = input->release_hotkey(input->user, handle);
+    if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) {
+        handle = {};
+        return true;
+    }
+    if (outError) *outError = status;
+    return false;
+}
+
+bool ReleaseHotkeys(Context& c, CabbirdStatusV1* outError = nullptr) noexcept {
+    const bool okPrimary = ReleaseHotkeyHandle(c.input, c.hotkeyPrimary, outError);
+    const bool okShift = ReleaseHotkeyHandle(c.input, c.hotkeyShift, outError);
+    return okPrimary && okShift;
+}
+
+void SyncHotkeys(Context& c, const Settings& settings) noexcept {
+    const std::uint32_t desiredKey = (settings.enabled != 0) ? settings.gatherKey : 0u;
+    const bool dirty = c.hotkeysDirty.exchange(false, std::memory_order_acq_rel);
+    if (!dirty && c.hotkeysSynced && c.registeredHotkeyKey == desiredKey) {
+        return;
+    }
+
+    if (!ReleaseHotkeys(c)) {
+        c.hotkeysDirty.store(true, std::memory_order_release);
+        return;
+    }
+
+    c.registeredHotkeyKey = desiredKey;
+    c.hotkeysSynced = true;
+    c.hotkeyConflict.store(false, std::memory_order_release);
+    c.hotkeyUnavailable.store(false, std::memory_order_release);
+    c.pendingHotkeyPresses.store(0u, std::memory_order_release);
+
+    if (desiredKey == 0u) return;
+
+    if (!c.input || c.input->struct_size < sizeof(CabbirdInputServiceV1) || !c.input->register_hotkey ||
+        !c.input->release_hotkey) {
+        c.hotkeyUnavailable.store(true, std::memory_order_release);
+        return;
+    }
+
+    CabbirdHotkeySpecV1 primarySpec{
+        sizeof(primarySpec), CABBIRD_INPUT_MODIFIER_V1_NONE, desiredKey, CABBIRD_HOTKEY_V1_NONE,
+        StringView("one-press-gather.trigger")};
+    CabbirdGenerationHandleV1 primaryHandle{};
+    const auto status =
+        c.input->register_hotkey(c.input->user, &primarySpec, OnGatherHotkeyPressed, &c, &primaryHandle);
+    if (Succeeded(status) && primaryHandle.id != 0u) {
+        c.hotkeyPrimary = primaryHandle;
+
+        // Best-effort Shift companion so pressing the gather key while sprinting (holding Shift) also triggers.
+        CabbirdHotkeySpecV1 shiftSpec{
+            sizeof(shiftSpec), CABBIRD_INPUT_MODIFIER_V1_SHIFT, desiredKey, CABBIRD_HOTKEY_V1_NONE,
+            StringView("one-press-gather.trigger.shift")};
+        CabbirdGenerationHandleV1 shiftHandle{};
+        if (Succeeded(c.input->register_hotkey(c.input->user, &shiftSpec, OnGatherHotkeyPressed, &c, &shiftHandle)) &&
+            shiftHandle.id != 0u) {
+            c.hotkeyShift = shiftHandle;
+        }
+        return;
+    }
+
+    if (status.code == CABBIRD_STATUS_V1_UNAVAILABLE) {
+        c.hotkeyUnavailable.store(true, std::memory_order_release);
+        return;
+    }
+
+    // Per cabbird.input contract, do not bypass a registration conflict with polling.
+    c.hotkeyConflict.store(true, std::memory_order_release);
+    LogWarningOnce(c, "Gather hotkey conflicts with another binding; rebind the gather key in settings");
+}
+
 struct ClickInspectPayload {
     Context* context{};
     rt::Object* manager{};
@@ -190,7 +301,8 @@ bool CABBIRD_CALL TryTriggerButtonClickDetour(rt::Object* self, std::int32_t sid
     if (c->methodHooks->with_runtime &&
         Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, InspectClickRuntime, &payload))) {
         const auto nowTick = GetTickCount64();
-        if (payload.result.decision == ClickDecision::InterceptTool && payload.result.target.mapId > 0) {
+        if (payload.result.decision == ClickDecision::InterceptTool &&
+            (payload.result.target.mapId > 0 || payload.result.target.sid > 0)) {
             try {
                 std::scoped_lock lock(c->interceptMutex);
                 if (c->interceptedQueue.size() < 16u) {
@@ -199,6 +311,7 @@ bool CABBIRD_CALL TryTriggerButtonClickDetour(rt::Object* self, std::int32_t sid
             } catch (...) {}
             c->lastNativeGatherSid.store(sid, std::memory_order_release);
             c->lastNativeGatherTick.store(nowTick, std::memory_order_release);
+            c->nativeGatherPending.store(true, std::memory_order_release);
             return true;
         }
         const bool handled = original(self, sid, method);
@@ -206,6 +319,7 @@ bool CABBIRD_CALL TryTriggerButtonClickDetour(rt::Object* self, std::int32_t sid
             if (payload.result.decision == ClickDecision::PassThroughGather) {
                 c->lastNativeGatherSid.store(sid, std::memory_order_release);
                 c->lastNativeGatherTick.store(nowTick, std::memory_order_release);
+                c->nativeGatherPending.store(true, std::memory_order_release);
             } else {
                 c->lastNativeOtherTick.store(nowTick, std::memory_order_release);
             }
@@ -241,7 +355,7 @@ void SyncMethodHook(Context& c, const CabbirdIl2CppApiV2& api, const Settings& s
             !Succeeded(c.methodHooks->refresh(c.methodHooks->user, c.triggerHook.info.handle))) {
             ReleaseMethodHook(c);
             c.triggerHook.attempted = true;
-            LogWarningOnce(c, "TryTriggerButtonClick hook dispatch ownership changed; falling back to key polling");
+            LogWarningOnce(c, "TryTriggerButtonClick hook dispatch ownership changed; falling back to hotkey trigger");
         }
         return;
     }
@@ -253,7 +367,7 @@ void SyncMethodHook(Context& c, const CabbirdIl2CppApiV2& api, const Settings& s
         const auto* method = r.TryMethod(GatherEngine::kInteractMgr, "TryTriggerButtonClick", "System.Boolean",
                                          {"System.Int32"}, false);
         if (!method) {
-            LogWarningOnce(c, "WorldInteractManager.TryTriggerButtonClick unavailable; using key listener fallback");
+            LogWarningOnce(c, "WorldInteractManager.TryTriggerButtonClick unavailable; using hotkey trigger only");
             return;
         }
         const CabbirdStringViewV1 paramTypes[]{StringView("System.Int32")};
@@ -271,7 +385,7 @@ void SyncMethodHook(Context& c, const CabbirdIl2CppApiV2& api, const Settings& s
             c.triggerHook.info = {sizeof(c.triggerHook.info)};
             c.triggerHook.passthrough = 0u;
             c.triggerHook.method = nullptr;
-            LogWarningOnce(c, "TryTriggerButtonClick hook unavailable on this build; using key listener fallback");
+            LogWarningOnce(c, "TryTriggerButtonClick hook unavailable on this build; using hotkey trigger only");
         }
     } catch (...) {
         c.triggerHook.info = {sizeof(c.triggerHook.info)};
@@ -285,6 +399,7 @@ struct TickPayload {
     Settings settings{};
     CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
     bool keyPressed{};
+    bool nativeGatherTriggered{};
     std::vector<InterceptedTarget> intercepted;
     std::int32_t skipNativeSid{};
     bool nativeOtherJustRan{};
@@ -300,8 +415,8 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         SyncMethodHook(c, *api, payload.settings);
 
         std::string warning;
-        c.engine.Tick(*api, payload.player, payload.settings, payload.keyPressed, payload.intercepted,
-                      payload.skipNativeSid, payload.nativeOtherJustRan, warning);
+        c.engine.Tick(*api, payload.player, payload.settings, payload.keyPressed, payload.nativeGatherTriggered,
+                      payload.intercepted, payload.skipNativeSid, payload.nativeOtherJustRan, warning);
         if (!warning.empty()) LogWarningOnce(c, warning);
         return Ok();
     } catch (const std::exception& e) {
@@ -330,6 +445,7 @@ CabbirdStatusV1 CABBIRD_CALL OnGameStopCleanup(void* raw) noexcept {
     return Ok();
 }
 
+// Fallback only when cabbird.input register_hotkey is unavailable on the host.
 bool PollGatherKeyRisingEdge(Context& c, std::uint32_t gatherKey) noexcept {
     if (gatherKey == 0u || !c.input || !c.input->snapshot || c.capturingKey.load(std::memory_order_acquire)) {
         c.prevKeyDown = false;
@@ -343,6 +459,11 @@ bool PollGatherKeyRisingEdge(Context& c, std::uint32_t gatherKey) noexcept {
     if (sample.sequence == c.lastInputSequence) return false;
     c.lastInputSequence = sample.sequence;
 
+    if (sample.sequence != 0u && sample.sequence == c.suppressKeySequence.load(std::memory_order_acquire)) {
+        c.prevKeyDown = KeyDownInSnapshot(sample, gatherKey);
+        return false;
+    }
+
     const std::uint32_t captureMask =
         (gatherKey >= 4u && gatherKey <= 6u)
             ? CABBIRD_INPUT_CAPTURE_V1_MOUSE
@@ -351,8 +472,19 @@ bool PollGatherKeyRisingEdge(Context& c, std::uint32_t gatherKey) noexcept {
         c.prevKeyDown = false;
         return false;
     }
-    const bool down = (sample.modifiers == 0u) && KeyDownInSnapshot(sample, gatherKey);
-    const bool pressed = down && !c.prevKeyDown;
+
+    const bool allowedMods =
+        (sample.modifiers == CABBIRD_INPUT_MODIFIER_V1_NONE) ||
+        (sample.modifiers == CABBIRD_INPUT_MODIFIER_V1_SHIFT);
+    bool wasPressed = false;
+    if (allowedMods && c.input->was_pressed) {
+        std::int32_t edge{};
+        if (Succeeded(c.input->was_pressed(c.input->user, gatherKey, &edge)) && edge != 0) {
+            wasPressed = true;
+        }
+    }
+    const bool down = allowedMods && KeyDownInSnapshot(sample, gatherKey);
+    const bool pressed = wasPressed || (down && !c.prevKeyDown);
     c.prevKeyDown = down;
     return pressed;
 }
@@ -370,17 +502,20 @@ void HandleKeyCapture(Context& c, Settings& settings) noexcept {
         if (vk == 7u) continue;
         std::int32_t pressed{};
         if (!Succeeded(c.input->was_pressed(c.input->user, vk, &pressed)) || pressed == 0) continue;
+        c.suppressKeySequence.store(sample.sequence, std::memory_order_release);
         if (vk == 0x1Bu) {
             c.capturingKey.store(false, std::memory_order_release);
             return;
         }
         if (vk == 0x08u || vk == 0x2Eu) {
             settings.gatherKey = 0u;
+            c.hotkeysDirty.store(true, std::memory_order_release);
             c.capturingKey.store(false, std::memory_order_release);
             return;
         }
         if (IsValidBindKey(vk)) {
             settings.gatherKey = vk;
+            c.hotkeysDirty.store(true, std::memory_order_release);
             c.capturingKey.store(false, std::memory_order_release);
             return;
         }
@@ -432,13 +567,14 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
         spec.initial_width = 410.0f;
-        spec.initial_height = 370.0f;
+        spec.initial_height = 350.0f;
         spec.minimum_width = 340.0f;
-        spec.minimum_height = 280.0f;
+        spec.minimum_height = 260.0f;
         spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
 
+        c.hotkeysDirty.store(true, std::memory_order_release);
         g_active.store(&c, std::memory_order_release);
         c.running.store(true, std::memory_order_release);
         return Ok();
@@ -456,6 +592,12 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         ReleaseMethodHook(c);
 
         CabbirdStatusV1 result = Ok();
+        if (!ReleaseHotkeys(c, &result)) {
+            LogWarningOnce(c, "Failed to release gather hotkey on stop");
+        }
+        c.hotkeysSynced = false;
+        c.registeredHotkeyKey = 0u;
+
         if (c.stopCleanup.id != 0u) {
             const auto released = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.stopCleanup);
             if (Succeeded(released) || released.code == CABBIRD_STATUS_V1_NOT_FOUND) c.stopCleanup = {};
@@ -498,7 +640,19 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             settings = c.settings;
         }
 
-        const bool keyPressed = settings.enabled ? PollGatherKeyRisingEdge(c, settings.gatherKey) : false;
+        SyncHotkeys(c, settings);
+
+        bool keyPressed = false;
+        if (!settings.enabled) {
+            static_cast<void>(c.pendingHotkeyPresses.exchange(0u, std::memory_order_acq_rel));
+            c.prevKeyDown = false;
+        } else if (c.hotkeyUnavailable.load(std::memory_order_acquire)) {
+            keyPressed = PollGatherKeyRisingEdge(c, settings.gatherKey);
+        } else {
+            keyPressed = c.pendingHotkeyPresses.exchange(0u, std::memory_order_acq_rel) > 0u;
+        }
+
+        const bool nativeGatherTriggered = c.nativeGatherPending.exchange(false, std::memory_order_acq_rel);
 
         std::vector<InterceptedTarget> intercepted;
         {
@@ -522,6 +676,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         payload.settings = settings;
         payload.player = playerSnap;
         payload.keyPressed = keyPressed;
+        payload.nativeGatherTriggered = nativeGatherTriggered;
         payload.intercepted = std::move(intercepted);
         payload.skipNativeSid = skipSid;
         payload.nativeOtherJustRan = recentOther;
@@ -593,8 +748,16 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                        0.0f) != 0) {
             c.capturingKey.store(false, std::memory_order_release);
             c.settings.gatherKey = kDefaultGatherKey;
+            c.hotkeysDirty.store(true, std::memory_order_release);
         }
         HandleKeyCapture(c, c.settings);
+
+        if (c.settings.enabled != 0 && c.settings.gatherKey != 0u &&
+            c.hotkeyConflict.load(std::memory_order_acquire)) {
+            ui->text(ui->user,
+                     StringView(c.text.Text("settings.key_conflict",
+                                            "Hotkey conflicts with another binding; rebind the gather key")));
+        }
 
         ui->slider_float(ui->user, StringView(c.text.Label("settings.range", "Gather range (m)", "opg.range")),
                          &c.settings.gatherRange, kMinGatherRange, kMaxGatherRange);
@@ -630,12 +793,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         ui->text(ui->user, StringView(c.text.Text("settings.section_behavior", "Execution & safety")));
         ui->checkbox(
             ui->user,
-            StringView(c.text.Label("settings.instant_mode", "Instant completion (skip 3-hit swing)", "opg.instant")),
-            &c.settings.instantToolMode);
-        ui->checkbox(
-            ui->user,
             StringView(c.text.Label("settings.intercept_prompt",
-                                    "Intercept native tool prompt (avoid swing lock)", "opg.intercept")),
+                                    "Intercept native tool prompt (skip swing lock)", "opg.intercept")),
             &c.settings.interceptNativePrompt);
         ui->checkbox(
             ui->user,
@@ -645,6 +804,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         Sanitize(c.settings);
         if (c.settings != before) {
+            if (c.settings.enabled != before.enabled || c.settings.gatherKey != before.gatherKey) {
+                c.hotkeysDirty.store(true, std::memory_order_release);
+            }
             static_cast<void>(c.store.QueueSave(c.settings));
         }
     } catch (...) {}
