@@ -21,7 +21,7 @@ inline constexpr std::uint32_t kDefaultGatherKey = 0x46u; // VK 'F'
 inline constexpr std::uint32_t kMinMaxPerPress = 1u;
 inline constexpr std::uint32_t kMaxMaxPerPress = 12u;
 inline constexpr char kConfigSchemaId[] = "one-press-gather-settings";
-inline constexpr std::uint32_t kConfigSchemaVersion = 1u;
+inline constexpr std::uint32_t kConfigSchemaVersion = 2u;
 
 struct Settings {
     int enabled{1};
@@ -32,14 +32,14 @@ struct Settings {
 
     int includeType1Direct{1};
     int includeLooseDrops{1};
-    int includeType2Attack{1};
+    // Attack-breakable & puzzle-breakable options are temporarily disabled/hidden until verified.
+    int includeType2Attack{0};
     int includePlayableBreakable{0};
     int includeType3Tool{1};
 
     int instantToolMode{1};
     int interceptNativePrompt{1};
     int yieldToOtherPrompts{1};
-    int showOverlayHint{1};
 
     bool operator==(const Settings&) const = default;
 };
@@ -69,14 +69,13 @@ inline void Sanitize(Settings& s) noexcept {
 
     s.includeType1Direct = s.includeType1Direct ? 1 : 0;
     s.includeLooseDrops = s.includeLooseDrops ? 1 : 0;
-    s.includeType2Attack = s.includeType2Attack ? 1 : 0;
-    s.includePlayableBreakable = s.includePlayableBreakable ? 1 : 0;
+    s.includeType2Attack = 0;
+    s.includePlayableBreakable = 0;
     s.includeType3Tool = s.includeType3Tool ? 1 : 0;
 
     s.instantToolMode = s.instantToolMode ? 1 : 0;
     s.interceptNativePrompt = s.interceptNativePrompt ? 1 : 0;
     s.yieldToOtherPrompts = s.yieldToOtherPrompts ? 1 : 0;
-    s.showOverlayHint = s.showOverlayHint ? 1 : 0;
 }
 
 inline std::string_view ConfigSchemaJson() noexcept {
@@ -91,13 +90,10 @@ inline std::string_view ConfigSchemaJson() noexcept {
     "maxPerPress": { "type": "integer", "minimum": 1, "maximum": 12 },
     "includeType1Direct": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeLooseDrops": { "type": "integer", "minimum": 0, "maximum": 1 },
-    "includeType2Attack": { "type": "integer", "minimum": 0, "maximum": 1 },
-    "includePlayableBreakable": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeType3Tool": { "type": "integer", "minimum": 0, "maximum": 1 },
     "instantToolMode": { "type": "integer", "minimum": 0, "maximum": 1 },
     "interceptNativePrompt": { "type": "integer", "minimum": 0, "maximum": 1 },
-    "yieldToOtherPrompts": { "type": "integer", "minimum": 0, "maximum": 1 },
-    "showOverlayHint": { "type": "integer", "minimum": 0, "maximum": 1 }
+    "yieldToOtherPrompts": { "type": "integer", "minimum": 0, "maximum": 1 }
   },
   "required": [
     "enabled",
@@ -107,13 +103,10 @@ inline std::string_view ConfigSchemaJson() noexcept {
     "maxPerPress",
     "includeType1Direct",
     "includeLooseDrops",
-    "includeType2Attack",
-    "includePlayableBreakable",
     "includeType3Tool",
     "instantToolMode",
     "interceptNativePrompt",
-    "yieldToOtherPrompts",
-    "showOverlayHint"
+    "yieldToOtherPrompts"
   ]
 })";
 }
@@ -132,13 +125,10 @@ inline std::string SerializeSettings(const Settings& raw) {
         << "\"maxPerPress\":" << s.maxPerPress << ","
         << "\"includeType1Direct\":" << s.includeType1Direct << ","
         << "\"includeLooseDrops\":" << s.includeLooseDrops << ","
-        << "\"includeType2Attack\":" << s.includeType2Attack << ","
-        << "\"includePlayableBreakable\":" << s.includePlayableBreakable << ","
         << "\"includeType3Tool\":" << s.includeType3Tool << ","
         << "\"instantToolMode\":" << s.instantToolMode << ","
         << "\"interceptNativePrompt\":" << s.interceptNativePrompt << ","
-        << "\"yieldToOtherPrompts\":" << s.yieldToOtherPrompts << ","
-        << "\"showOverlayHint\":" << s.showOverlayHint
+        << "\"yieldToOtherPrompts\":" << s.yieldToOtherPrompts
         << "}";
     return out.str();
 }
@@ -219,13 +209,10 @@ inline bool ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc
     }
     read_toggle("includeType1Direct", loaded.includeType1Direct);
     read_toggle("includeLooseDrops", loaded.includeLooseDrops);
-    read_toggle("includeType2Attack", loaded.includeType2Attack);
-    read_toggle("includePlayableBreakable", loaded.includePlayableBreakable);
     read_toggle("includeType3Tool", loaded.includeType3Tool);
     read_toggle("instantToolMode", loaded.instantToolMode);
     read_toggle("interceptNativePrompt", loaded.interceptNativePrompt);
     read_toggle("yieldToOtherPrompts", loaded.yieldToOtherPrompts);
-    read_toggle("showOverlayHint", loaded.showOverlayHint);
 
     Sanitize(loaded);
     out = loaded;

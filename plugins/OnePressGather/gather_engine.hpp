@@ -28,13 +28,6 @@ enum class GatherKind : std::uint8_t {
     LooseDrop = 4
 };
 
-struct NearbySummary {
-    std::uint32_t totalInRange{};
-    std::uint32_t hiddenFromNativePrompt{};
-    GatherKind nearestKind{GatherKind::None};
-    bool hasNativeOtherPrompt{};
-};
-
 struct InterceptedTarget {
     std::int32_t mapId{};
     std::int32_t sid{};
@@ -160,16 +153,14 @@ public:
     }
 
     // Per-frame Game tick: advances incremental scene scan, drives pending protocol/auto-hit tasks,
-    // updates nearby HUD summary, and dispatches queued intercepts or gather-key presses.
+    // and dispatches queued intercepts or gather-key presses.
     void Tick(const CabbirdIl2CppApiV2& api, const CabbirdUnityPlayerSnapshotV1& player,
               const Settings& settings, bool gatherKeyPressed,
               const std::vector<InterceptedTarget>& intercepted, std::int32_t skipNativeSid,
-              bool nativeNonGatherJustRan, NearbySummary& outSummary, std::string& outWarning) {
-        outSummary = {};
+              bool nativeNonGatherJustRan, std::string& outWarning) {
         if (!PlayerValid(player)) return;
         if (!settings.enabled && intercepted.empty() && activeReplies_.empty() &&
             pendingProtocol_.empty() && pendingNativeHits_.empty()) {
-            cachedSummary_ = {};
             return;
         }
 
@@ -210,35 +201,16 @@ public:
             }
         }
 
-        // 2. Refresh lightweight nearby summary (every ~120ms, or immediately on key press).
-        const bool needScan = gatherKeyPressed ||
-                              (settings.enabled && settings.showOverlayHint && now >= nextOverlayScan_);
-        if (!needScan) {
-            outSummary = cachedSummary_;
-            return;
-        }
-        nextOverlayScan_ = now + 0.12;
+        // 2. Only scan and dispatch nearby collectibles when the gather key is pressed.
+        if (!gatherKeyPressed || !settings.enabled) return;
 
         const auto interactScan = ScanInteracts(r, playerPos, settings.gatherRange);
-        std::vector<Candidate> candidates;
-        CollectCandidates(r, map, playerPos, settings, now, interactScan, skipNativeSid, candidates);
-
-        // Compute overlay HUD summary from current candidates.
-        NearbySummary summary{};
-        summary.hasNativeOtherPrompt = interactScan.hasNativeOtherPrompt;
-        for (const auto& c : candidates) {
-            ++summary.totalInRange;
-            if (!c.hasNativePrompt) ++summary.hiddenFromNativePrompt;
-        }
-        if (!candidates.empty()) summary.nearestKind = candidates.front().kind;
-        cachedSummary_ = summary;
-        outSummary = summary;
-
-        // 3. If the player pressed the gather key, execute unified one-press gather!
-        if (!gatherKeyPressed || !settings.enabled) return;
         if (settings.yieldToOtherPrompts && (nativeNonGatherJustRan || interactScan.hasNativeOtherPrompt)) {
             return;
         }
+
+        std::vector<Candidate> candidates;
+        CollectCandidates(r, map, playerPos, settings, now, interactScan, skipNativeSid, candidates);
 
         const std::size_t budget =
             settings.gatherAllInRange ? static_cast<std::size_t>(settings.maxPerPress) : 1u;
@@ -1478,10 +1450,8 @@ private:
         breakableGrid_.clear();
         breakableById_.clear();
         scan_ = {};
-        cachedSummary_ = {};
         cacheReady_ = false;
         cacheBuiltAt_ = 0.0;
-        nextOverlayScan_ = 0.0;
         nextPrune_ = 0.0;
     }
 
@@ -1506,7 +1476,6 @@ private:
     bool cacheReady_{};
     double cacheBuiltAt_{};
     double lastTime_{};
-    double nextOverlayScan_{};
     double nextPrune_{};
 
     std::unordered_map<std::int32_t, double> mapCooldown_;
@@ -1514,7 +1483,6 @@ private:
     std::vector<std::unique_ptr<ReplyTask>> activeReplies_;
     std::unordered_map<std::int32_t, ProtocolJob> pendingProtocol_;
     std::unordered_map<std::int32_t, NativeHitJob> pendingNativeHits_;
-    NearbySummary cachedSummary_{};
 };
 
 } // namespace one_press_gather

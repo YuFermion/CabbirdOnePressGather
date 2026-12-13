@@ -101,9 +101,6 @@ struct Context {
     std::uint64_t lastInputSequence{};
     std::uint64_t captureStartSequence{};
 
-    std::mutex overlayMutex;
-    NearbySummary overlaySummary{};
-
     std::mutex logMutex;
     std::string lastWarning;
 };
@@ -302,14 +299,9 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         }
         SyncMethodHook(c, *api, payload.settings);
 
-        NearbySummary summary{};
         std::string warning;
         c.engine.Tick(*api, payload.player, payload.settings, payload.keyPressed, payload.intercepted,
-                      payload.skipNativeSid, payload.nativeOtherJustRan, summary, warning);
-        {
-            std::scoped_lock lock(c.overlayMutex);
-            c.overlaySummary = summary;
-        }
+                      payload.skipNativeSid, payload.nativeOtherJustRan, warning);
         if (!warning.empty()) LogWarningOnce(c, warning);
         return Ok();
     } catch (const std::exception& e) {
@@ -363,84 +355,6 @@ bool PollGatherKeyRisingEdge(Context& c, std::uint32_t gatherKey) noexcept {
     const bool pressed = down && !c.prevKeyDown;
     c.prevKeyDown = down;
     return pressed;
-}
-
-void DrawOverlayHint(Context& c, const CabbirdUiServiceV1* ui, const Settings& settings) noexcept {
-    if (!settings.enabled || !settings.showOverlayHint || settings.gatherKey == 0u ||
-        c.capturingKey.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (!HAS_UI_FIELD(ui, overlay_viewport_size) || !HAS_UI_FIELD(ui, overlay_measure_text) ||
-        !HAS_UI_FIELD(ui, overlay_text) || !HAS_UI_FIELD(ui, overlay_rect_filled)) {
-        return;
-    }
-
-    NearbySummary summary{};
-    {
-        std::scoped_lock lock(c.overlayMutex);
-        summary = c.overlaySummary;
-    }
-    if (summary.hiddenFromNativePrompt == 0u || summary.hasNativeOtherPrompt) return;
-
-    float vw{}, vh{};
-    ui->overlay_viewport_size(ui->user, &vw, &vh);
-    if (vw < 320.0f || vh < 240.0f) return;
-
-    const auto keyText = FormatKeyName(c.text, settings.gatherKey);
-    std::string label;
-    if (summary.hiddenFromNativePrompt == 1u) {
-        std::string kindText;
-        switch (summary.nearestKind) {
-        case GatherKind::Direct:
-            kindText = c.text.Text("overlay.kind_direct", "Direct gatherable");
-            break;
-        case GatherKind::Attack:
-            kindText = c.text.Text("overlay.kind_attack", "Attack-breakable");
-            break;
-        case GatherKind::Tool:
-            kindText = c.text.Text("overlay.kind_tool", "Ore / Wood");
-            break;
-        case GatherKind::LooseDrop:
-            kindText = c.text.Text("overlay.kind_loose", "Loose drop");
-            break;
-        default:
-            kindText = c.text.Text("overlay.kind_attack", "Attack-breakable");
-            break;
-        }
-        const std::string_view args[]{keyText, kindText};
-        label = c.text.Format("overlay.prompt_single", "[{0}] One-press gather: {1}", args);
-    } else {
-        const auto countText = std::to_string(summary.hiddenFromNativePrompt);
-        const std::string_view args[]{keyText, countText};
-        label = c.text.Format("overlay.prompt_multi", "[{0}] Nearby gatherables: {1}", args);
-    }
-
-    float tw{}, th{};
-    ui->overlay_measure_text(ui->user, StringView(label), 0.0f, &tw, &th);
-    if (tw <= 0.0f || th <= 0.0f) return;
-
-    constexpr float kPadX = 14.0f;
-    constexpr float kPadY = 8.0f;
-    const float boxW = tw + kPadX * 2.0f;
-    const float boxH = th + kPadY * 2.0f;
-    const float x = vw * 0.62f;
-    const float y = vh * 0.56f;
-    const float rounding = boxH * 0.5f;
-
-    if (HAS_UI_FIELD(ui, overlay_glass)) {
-        CabbirdUiGlassStyleV1 style{sizeof(style)};
-        style.variant = CABBIRD_UI_GLASS_V1_REGULAR;
-        style.tint_rgba = CABBIRD_RGBA_V1(22, 32, 46, 175);
-        style.rounding = rounding;
-        style.scale = 1.0f;
-        style.opacity = 0.94f;
-        style.refraction_scale = 1.0f;
-        ui->overlay_glass(ui->user, x, y, boxW, boxH, &style);
-    } else {
-        ui->overlay_rect_filled(ui->user, x, y, boxW, boxH, CABBIRD_RGBA_V1(18, 26, 38, 200), rounding);
-    }
-    ui->overlay_text(ui->user, x + kPadX, y + kPadY, StringView(label),
-                     CABBIRD_RGBA_V1(242, 248, 255, 255), 0.0f);
 }
 
 void HandleKeyCapture(Context& c, Settings& settings) noexcept {
@@ -518,9 +432,9 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
         spec.initial_width = 410.0f;
-        spec.initial_height = 460.0f;
+        spec.initial_height = 370.0f;
         spec.minimum_width = 340.0f;
-        spec.minimum_height = 300.0f;
+        spec.minimum_height = 280.0f;
         spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
@@ -595,8 +509,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         CabbirdUnityPlayerSnapshotV1 playerSnap{sizeof(playerSnap)};
         if (!Succeeded(c.player->snapshot(c.player->user, &playerSnap)) ||
             (playerSnap.flags & CABBIRD_UNITY_PLAYER_V1_VALID) == 0u) {
-            std::scoped_lock lock(c.overlayMutex);
-            c.overlaySummary = {};
             return;
         }
 
@@ -622,161 +534,119 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         if (!ui || !HAS_UI_FIELD(ui, text) || !HAS_UI_FIELD(ui, checkbox) || !HAS_UI_FIELD(ui, slider_float) ||
-            !HAS_UI_FIELD(ui, button) || !HAS_UI_FIELD(ui, separator)) {
+            !HAS_UI_FIELD(ui, button) || !HAS_UI_FIELD(ui, separator) || c.window.id == 0u) {
             return;
         }
 
-        Settings settingsCopy{};
-        {
-            std::scoped_lock lock(c.settingsMutex);
-            settingsCopy = c.settings;
+        CabbirdWindowStateV1 state{sizeof(state)};
+        if (!Succeeded(c.windows->state(c.windows->user, c.window, &state)) || state.open == 0) {
+            c.capturingKey.store(false, std::memory_order_release);
+            return;
+        }
+        std::int32_t visible{};
+        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible))) {
+            return;
+        }
+        struct EndWin {
+            const CabbirdWindowServiceV1* windows;
+            CabbirdGenerationHandleV1 handle;
+            ~EndWin() { static_cast<void>(windows->end(windows->user, handle)); }
+        } endWin{c.windows, c.window};
+
+        if (visible == 0) {
+            c.capturingKey.store(false, std::memory_order_release);
+            return;
         }
 
-        // 1. Settings window (only when open).
-        if (c.window.id != 0u) {
-            CabbirdWindowStateV1 state{sizeof(state)};
-            if (Succeeded(c.windows->state(c.windows->user, c.window, &state)) && state.open != 0) {
-                std::int32_t visible{};
-                if (Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible))) {
-                    struct EndWin {
-                        const CabbirdWindowServiceV1* windows;
-                        CabbirdGenerationHandleV1 handle;
-                        ~EndWin() { static_cast<void>(windows->end(windows->user, handle)); }
-                    } endWin{c.windows, c.window};
+        std::scoped_lock lock(c.settingsMutex);
+        const Settings before = c.settings;
 
-                    if (visible != 0) {
-                        std::scoped_lock lock(c.settingsMutex);
-                        const Settings before = c.settings;
+        ui->checkbox(ui->user,
+                     StringView(c.text.Label("settings.enabled", "Enable unified one-press gather", "opg.enabled")),
+                     &c.settings.enabled);
 
-                        ui->checkbox(ui->user,
-                                     StringView(c.text.Label("settings.enabled", "Enable unified one-press gather",
-                                                             "opg.enabled")),
-                                     &c.settings.enabled);
-
-                        // Keybind row
-                        ui->text(ui->user, StringView(c.text.Text("settings.gather_key", "Gather key")));
-                        if (HAS_UI_FIELD(ui, same_line)) {
-                            ui->same_line(ui->user, 0.0f, -1.0f);
-                        }
-                        const bool listening = c.capturingKey.load(std::memory_order_acquire);
-                        const std::string keyBtn =
-                            (listening ? c.text.Text("settings.key_listening", "Press a key (Esc cancels)")
-                                       : FormatKeyName(c.text, c.settings.gatherKey)) +
-                            "###opg.bind";
-                        if (ui->button(ui->user, StringView(keyBtn), 0.0f, 0.0f) != 0) {
-                            if (listening) {
-                                c.capturingKey.store(false, std::memory_order_release);
-                            } else {
-                                CabbirdInputSnapshotV1 sample{sizeof(sample)};
-                                if (Succeeded(c.input->snapshot(c.input->user, &sample))) {
-                                    c.captureStartSequence = sample.sequence;
-                                    c.capturingKey.store(true, std::memory_order_release);
-                                }
-                            }
-                        }
-                        if (HAS_UI_FIELD(ui, same_line)) {
-                            ui->same_line(ui->user, 0.0f, -1.0f);
-                        }
-                        if (ui->button(ui->user,
-                                       StringView(c.text.Label("settings.key_reset", "Reset F", "opg.reset")),
-                                       0.0f, 0.0f) != 0) {
-                            c.capturingKey.store(false, std::memory_order_release);
-                            c.settings.gatherKey = kDefaultGatherKey;
-                        }
-                        HandleKeyCapture(c, c.settings);
-
-                        ui->slider_float(
-                            ui->user,
-                            StringView(c.text.Label("settings.range", "Gather range (m)", "opg.range")),
-                            &c.settings.gatherRange, kMinGatherRange, kMaxGatherRange);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.gather_all", "Gather all targets in range per press",
-                                                    "opg.all")),
-                            &c.settings.gatherAllInRange);
-                        if (c.settings.gatherAllInRange != 0 && HAS_UI_FIELD(ui, input_uint32)) {
-                            auto limit = c.settings.maxPerPress;
-                            if (ui->input_uint32(
-                                    ui->user,
-                                    StringView(c.text.Label("settings.max_per_press", "Max targets per press",
-                                                            "opg.max")),
-                                    &limit, 1u, 1u) != 0) {
-                                c.settings.maxPerPress = std::clamp(limit, kMinMaxPerPress, kMaxMaxPerPress);
-                            }
-                        }
-
-                        ui->separator(ui->user);
-                        ui->text(ui->user,
-                                 StringView(c.text.Text("settings.section_types", "Unified collectible types")));
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.type1_direct",
-                                                    "Type 1: Direct gatherables (shrubs, herbs)", "opg.t1")),
-                            &c.settings.includeType1Direct);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.type1_loose", "Also pick up nearby loose drops",
-                                                    "opg.loose")),
-                            &c.settings.includeLooseDrops);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.type2_attack",
-                                                    "Type 2: Attack-breakable gatherables", "opg.t2")),
-                            &c.settings.includeType2Attack);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.type2_playable",
-                                                    "Include puzzle breakables", "opg.playable")),
-                            &c.settings.includePlayableBreakable);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.type3_tool",
-                                                    "Type 3: Tool nodes (pickaxe / axe)", "opg.t3")),
-                            &c.settings.includeType3Tool);
-
-                        ui->separator(ui->user);
-                        ui->text(ui->user,
-                                 StringView(c.text.Text("settings.section_behavior", "Execution & safety")));
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.instant_mode",
-                                                    "Instant completion (skip 3-hit swing)", "opg.instant")),
-                            &c.settings.instantToolMode);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.intercept_prompt",
-                                                    "Intercept native tool prompt (avoid swing lock)",
-                                                    "opg.intercept")),
-                            &c.settings.interceptNativePrompt);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.yield_other",
-                                                    "Yield when NPC / chest / waypoint prompt is active",
-                                                    "opg.yield")),
-                            &c.settings.yieldToOtherPrompts);
-                        ui->checkbox(
-                            ui->user,
-                            StringView(c.text.Label("settings.overlay_hint",
-                                                    "Show HUD prompt for attack-breakable nodes",
-                                                    "opg.overlay")),
-                            &c.settings.showOverlayHint);
-
-                        Sanitize(c.settings);
-                        if (c.settings != before) {
-                            static_cast<void>(c.store.QueueSave(c.settings));
-                        }
-                        settingsCopy = c.settings;
-                    } else {
-                        c.capturingKey.store(false, std::memory_order_release);
-                    }
-                }
-            } else {
+        // Keybind row
+        ui->text(ui->user, StringView(c.text.Text("settings.gather_key", "Gather key")));
+        if (HAS_UI_FIELD(ui, same_line)) {
+            ui->same_line(ui->user, 0.0f, -1.0f);
+        }
+        const bool listening = c.capturingKey.load(std::memory_order_acquire);
+        const std::string keyBtn =
+            (listening ? c.text.Text("settings.key_listening", "Press a key (Esc cancels)")
+                       : FormatKeyName(c.text, c.settings.gatherKey)) +
+            "###opg.bind";
+        if (ui->button(ui->user, StringView(keyBtn), 0.0f, 0.0f) != 0) {
+            if (listening) {
                 c.capturingKey.store(false, std::memory_order_release);
+            } else {
+                CabbirdInputSnapshotV1 sample{sizeof(sample)};
+                if (Succeeded(c.input->snapshot(c.input->user, &sample))) {
+                    c.captureStartSequence = sample.sequence;
+                    c.capturingKey.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (HAS_UI_FIELD(ui, same_line)) {
+            ui->same_line(ui->user, 0.0f, -1.0f);
+        }
+        if (ui->button(ui->user, StringView(c.text.Label("settings.key_reset", "Reset F", "opg.reset")), 0.0f,
+                       0.0f) != 0) {
+            c.capturingKey.store(false, std::memory_order_release);
+            c.settings.gatherKey = kDefaultGatherKey;
+        }
+        HandleKeyCapture(c, c.settings);
+
+        ui->slider_float(ui->user, StringView(c.text.Label("settings.range", "Gather range (m)", "opg.range")),
+                         &c.settings.gatherRange, kMinGatherRange, kMaxGatherRange);
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.gather_all", "Gather all targets in range per press", "opg.all")),
+            &c.settings.gatherAllInRange);
+        if (c.settings.gatherAllInRange != 0 && HAS_UI_FIELD(ui, input_uint32)) {
+            auto limit = c.settings.maxPerPress;
+            if (ui->input_uint32(
+                    ui->user, StringView(c.text.Label("settings.max_per_press", "Max targets per press", "opg.max")),
+                    &limit, 1u, 1u) != 0) {
+                c.settings.maxPerPress = std::clamp(limit, kMinMaxPerPress, kMaxMaxPerPress);
             }
         }
 
-        // 2. Optional HUD overlay pill (drawn even while settings window is closed via ui-overlay capability).
-        DrawOverlayHint(c, ui, settingsCopy);
+        ui->separator(ui->user);
+        ui->text(ui->user, StringView(c.text.Text("settings.section_types", "Unified collectible types")));
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.type1_direct", "Direct gatherables (shrubs, herbs)", "opg.t1")),
+            &c.settings.includeType1Direct);
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.type1_loose", "Also pick up nearby loose drops", "opg.loose")),
+            &c.settings.includeLooseDrops);
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.type3_tool", "Tool nodes (pickaxe / axe)", "opg.t3")),
+            &c.settings.includeType3Tool);
+
+        ui->separator(ui->user);
+        ui->text(ui->user, StringView(c.text.Text("settings.section_behavior", "Execution & safety")));
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.instant_mode", "Instant completion (skip 3-hit swing)", "opg.instant")),
+            &c.settings.instantToolMode);
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.intercept_prompt",
+                                    "Intercept native tool prompt (avoid swing lock)", "opg.intercept")),
+            &c.settings.interceptNativePrompt);
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.yield_other",
+                                    "Yield when NPC / chest / waypoint prompt is active", "opg.yield")),
+            &c.settings.yieldToOtherPrompts);
+
+        Sanitize(c.settings);
+        if (c.settings != before) {
+            static_cast<void>(c.store.QueueSave(c.settings));
+        }
     } catch (...) {}
 }
 
