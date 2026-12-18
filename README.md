@@ -6,6 +6,7 @@
 - **工具采集物（镐子采矿 / 斧子伐木）**：`HitCollectionAction` 与 `toolTypeID == 1 / 2` 的矿石、树木节点，自动校验背包内是否有对应工具（`CollectionToolStore`）：
   - 拦截原版 `WorldInteractManager.TryTriggerButtonClick` 跳过三下敲击动画硬直（按一下即可自由移动）。
   - 通过原生 `BreakableItem.SetDamageRecord(..., InteractCollectTool)` 携带最优采集工具（`toolTypeId`、`toolCfgId` 与 `TDCollectionTool.damage`）按 ~300ms 间隔自动补满每一次伤害阶段直至采集完成，完整保留工具效率加成（斧/镐 `↑` 加成掉落）。
+- **经过自动采集（可选开关）**：在设置面板开启“经过时自动采集 (无需按采集键)”后，走近或疾跑经过范围内的采集物与掉落物即可自动采集（约 200ms 节流，支持搭配“范围内全部目标”与距离滑块，不触碰 NPC / 宝箱 / 传送点）。
 
 ## 第三方插件源安装
 

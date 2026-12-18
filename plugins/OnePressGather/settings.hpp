@@ -21,10 +21,11 @@ inline constexpr std::uint32_t kDefaultGatherKey = 0x46u; // VK 'F'
 inline constexpr std::uint32_t kMinMaxPerPress = 1u;
 inline constexpr std::uint32_t kMaxMaxPerPress = 12u;
 inline constexpr char kConfigSchemaId[] = "one-press-gather-settings";
-inline constexpr std::uint32_t kConfigSchemaVersion = 3u;
+inline constexpr std::uint32_t kConfigSchemaVersion = 4u;
 
 struct Settings {
     int enabled{1};
+    int autoGatherOnPassBy{0};
     std::uint32_t gatherKey{kDefaultGatherKey};
     float gatherRange{6.0f};
     int gatherAllInRange{0};
@@ -60,6 +61,7 @@ inline bool IsValidBindKey(std::uint32_t vk) noexcept {
 
 inline void Sanitize(Settings& s) noexcept {
     s.enabled = s.enabled ? 1 : 0;
+    s.autoGatherOnPassBy = s.autoGatherOnPassBy ? 1 : 0;
     if (!IsValidBindKey(s.gatherKey)) s.gatherKey = kDefaultGatherKey;
     if (!std::isfinite(s.gatherRange)) s.gatherRange = 6.0f;
     s.gatherRange = std::clamp(s.gatherRange, kMinGatherRange, kMaxGatherRange);
@@ -82,6 +84,7 @@ inline std::string_view ConfigSchemaJson() noexcept {
   "additionalProperties": false,
   "properties": {
     "enabled": { "type": "integer", "minimum": 0, "maximum": 1 },
+    "autoGatherOnPassBy": { "type": "integer", "minimum": 0, "maximum": 1 },
     "gatherKey": { "type": "integer", "minimum": 0, "maximum": 254 },
     "gatherRange": { "type": "number", "minimum": 1, "maximum": 40 },
     "gatherAllInRange": { "type": "integer", "minimum": 0, "maximum": 1 },
@@ -94,6 +97,7 @@ inline std::string_view ConfigSchemaJson() noexcept {
   },
   "required": [
     "enabled",
+    "autoGatherOnPassBy",
     "gatherKey",
     "gatherRange",
     "gatherAllInRange",
@@ -115,6 +119,7 @@ inline std::string SerializeSettings(const Settings& raw) {
     out << std::fixed << std::setprecision(2);
     out << "{"
         << "\"enabled\":" << s.enabled << ","
+        << "\"autoGatherOnPassBy\":" << s.autoGatherOnPassBy << ","
         << "\"gatherKey\":" << s.gatherKey << ","
         << "\"gatherRange\":" << s.gatherRange << ","
         << "\"gatherAllInRange\":" << s.gatherAllInRange << ","
@@ -192,6 +197,7 @@ inline bool ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc
 
     double num{};
     read_toggle("enabled", loaded.enabled);
+    read_toggle("autoGatherOnPassBy", loaded.autoGatherOnPassBy);
     if (read_number("gatherKey", num) && num >= 0.0 && num <= 254.0) {
         loaded.gatherKey = static_cast<std::uint32_t>(std::llround(num));
     }

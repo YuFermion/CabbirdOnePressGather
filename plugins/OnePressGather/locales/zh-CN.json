@@ -10,6 +10,7 @@
     "settings.key_reset": "恢复 F",
     "settings.key_unbound": "未绑定",
     "settings.key_conflict": "采集触发键与其他热键冲突，请重新绑定",
+    "settings.auto_pass": "经过时自动采集 (无需按采集键)",
     "settings.range": "采集触发距离 (米)",
     "settings.gather_all": "按一下采集范围内全部目标",
     "settings.max_per_press": "单次最多采集数量",

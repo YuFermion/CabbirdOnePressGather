@@ -567,9 +567,9 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
         spec.initial_width = 410.0f;
-        spec.initial_height = 350.0f;
+        spec.initial_height = 380.0f;
         spec.minimum_width = 340.0f;
-        spec.minimum_height = 260.0f;
+        spec.minimum_height = 280.0f;
         spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
@@ -758,6 +758,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                      StringView(c.text.Text("settings.key_conflict",
                                             "Hotkey conflicts with another binding; rebind the gather key")));
         }
+
+        ui->checkbox(
+            ui->user,
+            StringView(c.text.Label("settings.auto_pass", "Auto-gather when passing by (no key needed)", "opg.autopass")),
+            &c.settings.autoGatherOnPassBy);
 
         ui->slider_float(ui->user, StringView(c.text.Label("settings.range", "Gather range (m)", "opg.range")),
                          &c.settings.gatherRange, kMinGatherRange, kMaxGatherRange);

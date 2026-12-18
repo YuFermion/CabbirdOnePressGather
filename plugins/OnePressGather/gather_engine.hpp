@@ -90,6 +90,7 @@ public:
 
     static constexpr double kNativePromptRadiusSq = 4.5 * 4.5;
     static constexpr double kBurstWindowSeconds = 0.15;
+    static constexpr double kAutoGatherIntervalSeconds = 0.20;
 
     // Read-only inspection called from the optional TryTriggerButtonClick detour.
     // Never sends network packets or invokes interactive actions recursively.
@@ -255,6 +256,7 @@ public:
                 lastBurstSwept_ = false;
             }
             lastBurstDispatched_ += interceptedDispatched;
+            nextAutoGatherAt_ = std::max(nextAutoGatherAt_, now + kAutoGatherIntervalSeconds);
         }
 
         // If vanilla F natively handled a close gather target (PassThroughGather), count it toward the burst.
@@ -268,28 +270,39 @@ public:
             if (lastBurstDispatched_ == 0u) {
                 lastBurstDispatched_ = 1u;
             }
+            nextAutoGatherAt_ = std::max(nextAutoGatherAt_, now + kAutoGatherIntervalSeconds);
         }
 
         // 2. Decide whether to scan and dispatch targets in range.
-        // Run on explicit hotkey press, or when a native gather fired and gatherAllInRange is enabled
+        // Manual sweep runs on explicit hotkey press, or when a native gather fired and gatherAllInRange is enabled
         // so adjacent-frame ordering between the hotkey callback and TryTriggerButtonClick never drops a sweep.
-        const bool wantSweep =
+        // Pass-by auto-gather runs on a light throttle whenever enabled and no manual sweep is already running.
+        const bool manualSweep =
             settings.enabled && (gatherKeyPressed || (nativeGatherTriggered && settings.gatherAllInRange != 0));
-        if (!wantSweep) return;
+        const bool autoPassSweep =
+            settings.enabled && !manualSweep && settings.autoGatherOnPassBy != 0 && now >= nextAutoGatherAt_;
+        if (!manualSweep && !autoPassSweep) return;
 
-        const bool burstActiveNow = lastBurstAt_ >= 0.0 && (now - lastBurstAt_) < kBurstWindowSeconds;
+        const bool burstActiveNow =
+            manualSweep && lastBurstAt_ >= 0.0 && (now - lastBurstAt_) < kBurstWindowSeconds;
         if (burstActiveNow) {
             if (lastBurstSwept_) return;
             if (!settings.gatherAllInRange && lastBurstDispatched_ >= 1u) return;
             if (lastBurstDispatched_ >= budget) return;
         }
 
+        nextAutoGatherAt_ = now + kAutoGatherIntervalSeconds;
+
         const auto interactScan = ScanInteracts(r, playerPos, settings.gatherRange);
-        const bool otherPromptCloser =
-            interactScan.hasNativeOtherPrompt &&
-            interactScan.minOtherPromptDistSq < interactScan.minGatherPromptDistSq;
-        if (settings.yieldToOtherPrompts && !nativeGatherTriggered &&
-            (nativeNonGatherJustRan || otherPromptCloser)) {
+        if (manualSweep) {
+            const bool otherPromptCloser =
+                interactScan.hasNativeOtherPrompt &&
+                interactScan.minOtherPromptDistSq < interactScan.minGatherPromptDistSq;
+            if (settings.yieldToOtherPrompts && !nativeGatherTriggered &&
+                (nativeNonGatherJustRan || otherPromptCloser)) {
+                return;
+            }
+        } else if (settings.yieldToOtherPrompts && nativeNonGatherJustRan) {
             return;
         }
 
@@ -301,34 +314,38 @@ public:
         if (remainingBudget == 0u) return;
 
         std::size_t dispatched{};
-        bool yieldedOneNativeDirect = false;
-        const auto tools = ReadBestTools(r);
-        const auto nativeState = ReadNativeInteractState(r);
+        if (!candidates.empty()) {
+            bool yieldedOneNativeDirect = false;
+            const auto tools = ReadBestTools(r);
+            const auto nativeState = ReadNativeInteractState(r);
 
-        for (const auto& candidate : candidates) {
-            if (dispatched >= remainingBudget) break;
-            // If the player pressed the vanilla F key while a native Type 1 prompt is already active
-            // and TryTriggerButtonClick has not yet reported skipNativeSid on this tick, yield at most
-            // ONE closest native Direct prompt to the game so we do not duplicate that single click.
-            if (candidate.kind == GatherKind::Direct && candidate.hasNativePrompt &&
-                candidate.distanceSq <= kNativePromptRadiusSq && settings.gatherKey == kDefaultGatherKey &&
-                skipNativeSid == 0 && !yieldedOneNativeDirect) {
-                yieldedOneNativeDirect = true;
-                ++dispatched;
-                continue;
-            }
-            if (ExecuteCandidate(r, map, candidate, tools, nativeState, now, outWarning)) {
-                ++dispatched;
+            for (const auto& candidate : candidates) {
+                if (dispatched >= remainingBudget) break;
+                // If the player pressed the vanilla F key while a native Type 1 prompt is already active
+                // and TryTriggerButtonClick has not yet reported skipNativeSid on this tick, yield at most
+                // ONE closest native Direct prompt to the game so we do not duplicate that single click.
+                if (manualSweep && candidate.kind == GatherKind::Direct && candidate.hasNativePrompt &&
+                    candidate.distanceSq <= kNativePromptRadiusSq && settings.gatherKey == kDefaultGatherKey &&
+                    skipNativeSid == 0 && !yieldedOneNativeDirect) {
+                    yieldedOneNativeDirect = true;
+                    ++dispatched;
+                    continue;
+                }
+                if (ExecuteCandidate(r, map, candidate, tools, nativeState, now, outWarning)) {
+                    ++dispatched;
+                }
             }
         }
 
-        if (!burstActiveNow) {
-            lastBurstAt_ = now;
-            lastBurstDispatched_ = dispatched;
-        } else {
-            lastBurstDispatched_ += dispatched;
+        if (manualSweep) {
+            if (!burstActiveNow) {
+                lastBurstAt_ = now;
+                lastBurstDispatched_ = dispatched;
+            } else {
+                lastBurstDispatched_ += dispatched;
+            }
+            lastBurstSwept_ = true;
         }
-        lastBurstSwept_ = true;
     }
 
     // Must be called from the Game stop cleanup callback before Unload.
@@ -1833,6 +1850,7 @@ private:
         cacheReady_ = false;
         cacheBuiltAt_ = 0.0;
         nextPrune_ = 0.0;
+        nextAutoGatherAt_ = 0.0;
         lastBurstAt_ = -1.0;
         lastBurstDispatched_ = 0u;
         lastBurstSwept_ = false;
@@ -1861,6 +1879,7 @@ private:
     double cacheBuiltAt_{};
     double lastTime_{};
     double nextPrune_{};
+    double nextAutoGatherAt_{};
     double lastBurstAt_{-1.0};
     std::size_t lastBurstDispatched_{};
     bool lastBurstSwept_{};
